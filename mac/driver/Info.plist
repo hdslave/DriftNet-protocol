@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+ <key>CFBundleExecutable</key><string>Spante16</string>
+ <key>CFBundleIdentifier</key><string>com.hdslave.Spante16</string>
+ <key>CFBundleName</key><string>Spante 16</string>
+ <key>CFBundlePackageType</key><string>BNDL</string>
+ <key>CFBundleShortVersionString</key><string>0.2.0</string>
+ <key>CFBundleVersion</key><string>2</string>
+ <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ <key>CFPlugInDynamicRegistration</key><string>NO</string>
+ <key>CFPlugInFactories</key>
+ <dict>
+   <key>CC1B72ED-BFD0-4170-A39F-C2B868DF287A</key><string>SpanteCreate</string>
+ </dict>
+ <key>CFPlugInTypes</key>
+ <dict>
+   <key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+   <array><string>CC1B72ED-BFD0-4170-A39F-C2B868DF287A</string></array>
+ </dict>
+ <key>AudioServerPlugIn_MachServices</key><array/>
+ <key>AudioServerPlugIn_SandboxSafe</key><true/>
+</dict>
+</plist>

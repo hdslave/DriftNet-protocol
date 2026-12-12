@@ -1,15 +1,51 @@
 # Spante
 
-Stream all 16 TORAIZ SP-16 tracks over wired Ethernet from a Spante-enabled
-DriftOS build to a Mac. The Mac receiver can monitor the mix on stereo outputs,
-solo one track, feed 16 discrete outputs, or save a 16-channel file.
+Send all 16 TORAIZ SP-16 tracks from DriftOS over wired Ethernet to separate
+DAW inputs on a Mac. One Spante installer includes the receiver application
+and its **Spante 16** CoreAudio device. No other audio router is required.
 
-The direct link uses RTP/L24. It needs no clock server. The paired stream format
-supports an externally synchronized sender, with the clock requirements described
-[below](#clock-and-session-descriptions). AES67 interoperability and physical
-SP-16 latency still need validation.
+The direct link uses paired RTP/L24 streams and needs no clock server.
+[External synchronization](#clock-and-session-descriptions) is optional.
+Physical SP-16 latency and AES67 interoperability still need validation.
 
-## Direct link
+## Record in a Mac DAW
+
+1. Install the Spante package and restart the Mac so CoreAudio loads the
+   device. Open **Spante** from Applications. Allow local network access.
+2. Connect both endpoints to the same trusted wired IPv4 network. Choose
+   the Mac's Ethernet address. Audio is unencrypted.
+3. On the SP-16 open **UTILITY → AUDIO → NETWORK AUDIO** in a build of
+   [DriftOS](https://github.com/hdslave/DriftOS) with Spante support.
+   With the route **OFF**, enter the four parts of that address in
+   **MAC IP 1–4**, then switch **SPANTE 16 TRACKS** to **MAC IP**.
+   Alternatively select **MULTICAST** at both ends on an isolated network.
+4. In Spante select **DAW · 16 channels** and **Spante 16**, then
+   **Start routing**. The meters show received audio. **Silent test** runs
+   the receive path on a stereo device without playing it or feeding the DAW.
+5. Set the DAW to 48 kHz. Choose **Spante 16** as its input and your usual
+   audio interface for output. Assign mono inputs 1–16 to 16 tracks in
+   numerical order and arm them. Keep the receiver running while recording.
+   Never route the DAW mix back into Spante 16.
+
+Start with a 5 ms receive reserve and a 128-frame device period if available.
+Try 64 frames, then 4 ms, only after a clean test with all tracks active.
+If you hear gaps or see interruptions, try 8 or 12 ms. The reserve is only
+part of total latency. See [Mac setup and validation](mac/README.md).
+
+## Build the Mac package
+
+On macOS 14 or later with Xcode command-line tools, Rust and Python 3,
+run the following from this directory.
+
+```sh
+mac/build.sh
+```
+
+The local package is written to `out/Spante-<architecture>.pkg`. Local
+builds use ad hoc signatures and an unsigned installer. They are for
+development and have no Apple notarization.
+
+## Command-line receiver
 
 Use an isolated wired network or a direct Ethernet cable with both endpoints
 on the same IPv4 subnet. Audio is unencrypted. Use the Mac's Ethernet IPv4
@@ -89,8 +125,8 @@ remains asynchronous. See [RFC 7273](https://www.rfc-editor.org/rfc/rfc7273.html
 The original [single-flow protocol](docs/protocol-v0.md) remains the default
 when `--split` is omitted. `tx/` is the standalone test source. The actual
 engine tap and sender are in DriftOS. See [tests and tuning](docs/link.md)
-for local loopback and Docker checks. Windows output and a graphical mixer
-remain untested or unimplemented.
+for local loopback and Docker checks. The Mac app controls routing and metering.
+Mix the individual tracks in the DAW.
 
 ## License
 

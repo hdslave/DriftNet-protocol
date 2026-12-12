@@ -1,6 +1,8 @@
 // MIT OR Apache-2.0. See LICENSE-MIT, LICENSE-APACHE.
 mod live;
 mod net;
+#[cfg(target_os = "macos")]
+mod schedule;
 
 use clap::{ArgGroup, Parser};
 use std::fs::File;
@@ -44,8 +46,16 @@ struct Args {
     /// Device name substring.
     #[arg(long, requires = "live")]
     device: Option<String>,
+    /// Require a unique, complete output device name.
+    #[arg(long, requires = "device")]
+    device_exact: bool,
+    /// Stream bounded meter snapshots for the Mac app.
+    #[arg(long, requires = "live")]
+    meters: bool,
     #[arg(long)]
     list_devices: bool,
+    #[arg(long, requires = "list_devices")]
+    device_table: bool,
     /// Receive buffer budget in ms, including the reorder window.
     #[arg(long,default_value_t=5,value_parser=clap::value_parser!(u32).range(2..=100))]
     latency_ms: u32,

@@ -17,3 +17,6 @@ socket2 = "0.5"
 # Live soundcard output needs cpal (ALSA/JACK on Linux), which can't link
 # statically on musl — so containers build without it (file + null sinks only).
 live = ["cpal"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.4"

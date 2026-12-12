@@ -111,6 +111,41 @@ impl Output {
     }
 }
 
+// One snapshot per 50 ms. Only the reporter formats text or writes to
+// the GUI pipe. If the GUI is slow, keep the peaks until the next free slot.
+struct Snapshot {
+    counters: [u64; 11],
+    peaks: Frame,
+}
+
+fn meters() -> Producer<Snapshot> {
+    let (tx, mut rx) = RingBuffer::<Snapshot>::new(2);
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let stdout = io::stdout();
+        loop {
+            if let Ok(m) = rx.pop() {
+                let mut line = String::from("M1");
+                use std::fmt::Write as _;
+                for value in m.counters {
+                    let _ = write!(&mut line, " {value}");
+                }
+                for x in m.peaks {
+                    let _ = write!(&mut line, " {x:.6}");
+                }
+                if writeln!(stdout.lock(), "{line}").is_err() {
+                    return;
+                }
+            } else if rx.is_abandoned() {
+                return;
+            } else {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    });
+    tx
+}
+
 struct Worker {
     start: Instant,
     ring: Producer<(usize, Frame)>,
@@ -313,6 +348,39 @@ impl Worker {
         Ok(())
     }
 
+    fn publish(&mut self, tx: &mut Producer<Snapshot>) -> io::Result<()> {
+        if tx.is_abandoned() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "meter reader disconnected",
+            ));
+        }
+        let q = &self.timeline;
+        let counters = [
+            q.packets[0],
+            q.packets[1],
+            self.stats.under.load(Ordering::Relaxed) as u64,
+            self.overflow,
+            q.missing,
+            q.late,
+            q.restarts,
+            self.stats.quantum.load(Ordering::Relaxed) as u64,
+            (self.peak_correction * 1e6).round() as u64,
+            self.catchup_ms,
+            self.stats.frames.load(Ordering::Relaxed) as u64,
+        ];
+        if tx
+            .push(Snapshot {
+                counters,
+                peaks: self.peaks,
+            })
+            .is_ok()
+        {
+            self.peaks.fill(0.0);
+        }
+        Ok(())
+    }
+
     fn report(&mut self) {
         self.timeline.report();
         eprintln!("playout: out={} under={} overflow={} fifo={}f reorder={}f quantum={}f ratio={:.7} catchup_ms={} peak_ppm={:.0} peaks={:.3?}",
@@ -323,6 +391,7 @@ impl Worker {
     }
 
     fn receive(&mut self, args: &Args) -> io::Result<()> {
+        let mut monitor = args.meters.then(meters);
         let mut rx = net::listen(args)?;
         net::ready()?;
         let start = Instant::now();
@@ -331,6 +400,16 @@ impl Worker {
             .or(args.null.then_some(25))
             .map(Duration::from_secs);
         let mut report = start;
+        #[cfg(target_os = "macos")]
+        let policy = if args.meters {
+            let grant = crate::schedule::LivePolicy::request();
+            if grant.is_none() {
+                eprintln!("Spante scheduler fallback: interactive");
+            }
+            grant
+        } else {
+            None
+        };
         loop {
             if duration.is_some_and(|d| start.elapsed() >= d) {
                 break;
@@ -346,11 +425,18 @@ impl Worker {
             self.pump_with(self.start.elapsed().as_micros() as u64, |q, f, us| {
                 rx.recover(q, f, us)
             })?;
-            if args.live && report.elapsed() >= Duration::from_secs(1) {
+            if let Some(tx) = monitor.as_mut() {
+                if report.elapsed() >= Duration::from_millis(50) {
+                    self.publish(tx)?;
+                    report = Instant::now();
+                }
+            } else if args.live && report.elapsed() >= Duration::from_secs(1) {
                 self.report();
                 report = Instant::now();
             }
         }
+        #[cfg(target_os = "macos")]
+        drop(policy);
         self.report();
         if self.stats.frames.load(Ordering::Relaxed) == 0
             || self.stats.under.load(Ordering::Relaxed) > 0
@@ -392,6 +478,16 @@ pub fn run_live(args: &Args) -> io::Result<()> {
     if args.list_devices {
         for dev in host.output_devices().map_err(io::Error::other)? {
             if let Ok(cfg) = dev.default_output_config() {
+                if args.device_table {
+                    if let Ok(name) = dev.name() {
+                        if !name.contains(['\t', '\n', '\r'])
+                            && cfg.sample_format() == cpal::SampleFormat::F32
+                        {
+                            println!("{}\t{}\t{}", cfg.channels(), cfg.sample_rate().0, name);
+                        }
+                    }
+                    continue;
+                }
                 println!(
                     "{} ({}ch, {} Hz, {:?})",
                     dev.name().unwrap_or_default(),
@@ -404,6 +500,19 @@ pub fn run_live(args: &Args) -> io::Result<()> {
         return Ok(());
     }
     let device = match args.device.as_deref() {
+        Some(name) if args.device_exact => {
+            let mut matches = host
+                .output_devices()
+                .map_err(io::Error::other)?
+                .filter(|d| d.name().is_ok_and(|n| n == name));
+            let first = matches.next();
+            if matches.next().is_some() {
+                return Err(io::Error::other(
+                    "duplicate device names, rename one in Audio MIDI Setup",
+                ));
+            }
+            first
+        }
         Some(name) => host
             .output_devices()
             .map_err(io::Error::other)?
@@ -468,6 +577,100 @@ mod tests {
     fn pair(rate: u32, ms: &str) -> (Worker, Output) {
         let args = Args::parse_from(["spante-rx", "--split", "--null", "--latency-ms", ms]);
         Worker::new(&args, rate).unwrap()
+    }
+
+    // Run the built CoreAudio plug-in in a local host. The simulated
+    // 64-frame output callback feeds the ordinary HAL WriteMix path.
+    #[test]
+    #[ignore = "requires the Mac driver bundle and its local test host"]
+    fn paired_network_to_driver() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let mut host = Command::new(root.join("out/driver-probe"))
+            .arg(root.join("out/Spante16.driver"))
+            .arg("--frames")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = std::env::var_os("SPANTE_TEST_RTP").map(|path| std::fs::read(path).unwrap());
+        let (mut w, mut out) = pair(RATE, "5");
+        let mut data = [0.0; 64 * CH];
+        let mut buffer = [0u8; 64 * CH * 4];
+        let mut queued = 0;
+        let mut rising = [0usize; CH];
+        let mut last = [0f32; CH];
+        let mut counted = 0usize;
+        for n in 0..5000u32 {
+            for f in [0, 1] {
+                if let Some(packets) = &input {
+                    let offset = (n as usize * 2 + f) * 1164;
+                    net::inject(&mut w.timeline, f, &packets[offset..offset + 1164]);
+                } else {
+                    net::test_packet(&mut w.timeline, f, n);
+                }
+                w.pump().unwrap();
+            }
+            queued += MS;
+            if queued < 64 {
+                continue;
+            }
+            queued -= 64;
+            out.drain(&mut data, CH);
+            if n > 100 {
+                for frame in data.chunks_exact(CH) {
+                    for (track, &x) in frame.iter().enumerate() {
+                        if input.is_none() {
+                            assert!((x - (track + 1) as f32 / 128.0).abs() < 0.0001);
+                        }
+                        rising[track] += usize::from(last[track] <= 0.0 && x > 0.0);
+                        last[track] = x;
+                    }
+                    counted += 1;
+                }
+            }
+            for (x, bytes) in data.iter().zip(buffer.chunks_exact_mut(4)) {
+                bytes.copy_from_slice(&x.to_ne_bytes());
+            }
+            host.stdin.as_mut().unwrap().write_all(&buffer).unwrap();
+        }
+        assert!(host.wait().unwrap().success());
+        assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            w.overflow + w.timeline.missing + w.timeline.late + w.timeline.restarts,
+            0
+        );
+        assert_eq!(w.timeline.packets, [5000, 5000]);
+        if input.is_some() {
+            for (c, n) in rising.iter().enumerate() {
+                let hz = *n as f64 * f64::from(RATE) / counted as f64;
+                assert!(
+                    (hz - (200 + 50 * c) as f64).abs() < 1.5,
+                    "track {} measured {hz} Hz",
+                    c + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn slow_or_closed_meter_reader_cannot_stall_the_receiver() {
+        let (mut worker, _) = pair(RATE, "5");
+        let (mut tx, mut rx) = RingBuffer::new(1);
+        worker.peaks[0] = 0.25;
+        worker.publish(&mut tx).unwrap();
+        worker.peaks[15] = 0.75;
+        worker.publish(&mut tx).unwrap();
+        assert_eq!(rx.pop().unwrap().peaks[0], 0.25);
+        worker.publish(&mut tx).unwrap();
+        assert_eq!(rx.pop().unwrap().peaks[15], 0.75);
+        drop(rx);
+        assert_eq!(
+            worker.publish(&mut tx).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 
     #[test]

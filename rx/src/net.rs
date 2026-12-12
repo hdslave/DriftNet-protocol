@@ -479,9 +479,14 @@ pub fn test_packet(q: &mut Timeline, flow: usize, n: u32) {
     for (i, s) in bytes[12..].chunks_exact_mut(3).enumerate() {
         s[0] = (flow * 8 + i % 8 + 1) as u8;
     }
+    inject(q, flow, &bytes);
+}
+
+#[cfg(test)]
+pub fn inject(q: &mut Timeline, flow: usize, bytes: &[u8]) {
     q.insert(Datagram {
         flow,
-        bytes: &bytes,
+        bytes,
         arrival: Instant::now(),
     });
 }

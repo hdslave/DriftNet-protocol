@@ -15,6 +15,23 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <pthread/qos.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+
+// Match the hardware sender's periodic scheduling in native Mac tests.
+// Only the optional test source uses this policy, never the file writer.
+static int request_periodic(void) {
+  mach_timebase_info_data_t scale;
+  if (mach_timebase_info(&scale) != KERN_SUCCESS || !scale.numer)
+    return -1;
+  uint32_t ms = (uint32_t)(1000000ULL * scale.denom / scale.numer);
+  thread_time_constraint_policy_data_t policy = {ms, ms / 10, ms / 5, 1};
+  thread_port_t thread = mach_thread_self();
+  int status = thread_policy_set(thread, THREAD_TIME_CONSTRAINT_POLICY,
+                                 (thread_policy_t)&policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+  mach_port_deallocate(mach_task_self(), thread);
+  return status;
+}
 #endif
 
 #ifndef M_PI
@@ -47,9 +64,12 @@ int main(int argc, char **argv) {
   const char *refpath = NULL;
   int port = 0, secs = 20, fpp = 24, ttl = 1, opt;
   int port_set = 0;
-  int split = 0;
-  while ((opt = getopt(argc, argv, "sg:p:d:f:t:r:")) != -1) {
+  int split = 0, periodic = 0;
+  while ((opt = getopt(argc, argv, "Rsg:p:d:f:t:r:")) != -1) {
     switch (opt) {
+    case 'R':
+      periodic = 1;
+      break;
     case 's':
       split = 1;
       break;
@@ -73,11 +93,21 @@ int main(int argc, char **argv) {
       refpath = optarg;
       break;
     default:
-      fprintf(stderr, "usage: spante-tx [-s] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
+      fprintf(stderr, "usage: spante-tx [-R] [-s] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
       return 1;
     }
   }
 
+  if (periodic && (!split || refpath)) {
+    fprintf(stderr, "-R needs -s without a reference file\n");
+    return 1;
+  }
+#ifndef __APPLE__
+  if (periodic) {
+    fprintf(stderr, "-R is for macOS timing tests\n");
+    return 1;
+  }
+#endif
   if (split)
     fpp = 48;
   if (!port_set)
@@ -131,8 +161,12 @@ int main(int argc, char **argv) {
   uint64_t interval = (uint64_t)fpp * 1000000000u / RATE;
 #ifdef __APPLE__
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  if (periodic && request_periodic() != KERN_SUCCESS) {
+    fprintf(stderr, "time constraint unavailable\n");
+    return 1;
+  }
 #endif
-  uint64_t t0 = now_ns();
+  uint64_t max_late = 0, t0 = now_ns();
   long total_frames = (long)secs * RATE;
   long sent_frames = 0, late = 0, npkt = 0;
   while (sent_frames < total_frames) {
@@ -179,16 +213,22 @@ int main(int argc, char **argv) {
     }
     const uint64_t deadline = t0 + (uint64_t)npkt * interval;
     sleep_until(deadline);
-    if (now_ns() > deadline + interval)
+    const uint64_t first = now_ns();
+    if (first > deadline + interval)
       late++;
+    if (first > deadline + max_late)
+      max_late = first - deadline;
     dst.sin_port = htons((uint16_t)port);
     ssize_t w = sendto(fd, pkt, o, 0, (struct sockaddr *)&dst, sizeof(dst));
     if (w >= 0 && split) {
       /* Match the two DriftOS send slots without accumulating sleep error. */
       const uint64_t trailing = deadline + interval / 2;
       sleep_until(trailing);
-      if (now_ns() > trailing + interval)
+      const uint64_t second = now_ns();
+      if (second > trailing + interval)
         late++;
+      if (second > trailing + max_late)
+        max_late = second - trailing;
       dst.sin_port = htons((uint16_t)(port + 2));
       w = sendto(fd, upper, hi, 0, (struct sockaddr *)&dst, sizeof(dst));
     }
@@ -204,6 +244,7 @@ int main(int argc, char **argv) {
     perror("close ref");
     return 1;
   }
+  fprintf(stderr, "tx: worst scheduled send %llu us late\n", (unsigned long long)(max_late / 1000));
   fprintf(stderr, "tx: %ld packets, %ld frames, %ld late\n", npkt * (1 + split), sent_frames, late);
   return 0;
 }
