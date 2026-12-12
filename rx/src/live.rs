@@ -166,6 +166,7 @@ struct Worker {
     device_ms: usize,
     budget: usize,
     missing_run: [u8; 2],
+    over_target_ms: u8,
     base: f64,
     correction: f64,
     filtered: f64,
@@ -222,6 +223,7 @@ impl Worker {
                 device_ms,
                 budget: args.latency_ms as usize * MS,
                 missing_run: [0; 2],
+                over_target_ms: 0,
                 base,
                 correction: 0.0,
                 filtered: 0.0,
@@ -242,6 +244,7 @@ impl Worker {
             .store(self.generation, Ordering::Release);
         self.asrc.reset();
         self.missing_run = [0; 2];
+        self.over_target_ms = 0;
         self.filtered = 0.0;
         self.correction = 0.0;
     }
@@ -330,7 +333,14 @@ impl Worker {
             // pushes the device sees half a packet more on average. Center
             // the queue left after a callback on the requested latency.
             let target = self.prime + quantum.saturating_sub(self.device_ms / 2);
-            if !pending && self.stats.frames.load(Ordering::Relaxed) > 0 {
+            // A delayed callback can drain several periods in quick
+            // succession. Give it 12 consecutive 1 ms packets above the
+            // high-water mark before discarding queued audio. No extra
+            // priming or allocation, and the hard capacity always wins.
+            let high =
+                !pending && quantum != 0 && fill > target * 2 + quantum.max(self.device_ms * 2);
+            self.over_target_ms = if high { self.over_target_ms + 1 } else { 0 };
+            if !pending && !high && self.stats.frames.load(Ordering::Relaxed) > 0 {
                 // Frames on the healthy port that are held for the other
                 // half already count toward the reserve. Treating this as
                 // clock drift pitch-shifts the surviving tracks twice.
@@ -364,11 +374,7 @@ impl Worker {
                 .asrc
                 .process_into_buffer(&self.input, &mut self.output, None)
                 .map_err(io::Error::other)?;
-            if self.ring.slots() < n
-                // Before the first callback the period is unknown. Only
-                // the hard capacity limit is meaningful during that window.
-                || (!pending && quantum != 0 && fill > target * 2 + quantum.max(self.device_ms * 2))
-            {
+            if self.ring.slots() < n || self.over_target_ms >= 12 {
                 self.overflow += 1;
                 self.reset();
                 break;
@@ -906,6 +912,49 @@ mod tests {
             assert!(w.catchup_ms > 0);
             assert!(peak < 4.0 * MS as f64);
             assert!(w.filtered.abs() < MS as f64);
+        }
+    }
+
+    #[test]
+    fn brief_callback_pause_preserves_queued_tracks_but_a_real_backlog_resets() {
+        for quantum in [48, 64, 128] {
+            let (mut w, mut out) = pair(RATE, "5");
+            let mut audio = vec![0.0; CH * quantum];
+            let mut due = 0;
+            for n in 0..400 {
+                for flow in 0..2 {
+                    net::test_packet(&mut w.timeline, flow, n);
+                }
+                w.pump().unwrap();
+                assert_eq!(w.overflow, 0, "packet {n}, quantum {quantum}");
+                due += MS;
+                // Model a timer that wakes late, then catches up without
+                // missing a single callback on the audio timeline.
+                if (200..214).contains(&n) {
+                    continue;
+                }
+                while due >= quantum {
+                    due -= quantum;
+                    out.drain(&mut audio, CH);
+                    if n > 100 {
+                        for frame in audio.chunks_exact(CH) {
+                            for (c, x) in frame.iter().enumerate() {
+                                assert!((x - (c + 1) as f32 / 128.0).abs() < 0.0001);
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
+            assert_eq!(w.catchup_ms, 0);
+            for n in 400..435 {
+                for flow in 0..2 {
+                    net::test_packet(&mut w.timeline, flow, n);
+                }
+                w.pump().unwrap();
+            }
+            assert_eq!(w.overflow, 1);
+            assert_eq!(w.generation, 1);
         }
     }
 
