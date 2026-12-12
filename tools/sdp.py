@@ -37,7 +37,7 @@ def main():
     session = time.time_ns()
     for flow in range(2):
         tracks = f"{flow*8+1:02d}-{flow*8+8:02d}"
-        lines = ["v=0", f"o=- {session+flow} 1 IN IP4 {args.source}", f"s=Spante {tracks}",
+        lines = ["v=0", f"o=- {session+flow} 1 IN IP4 {args.source}", f"s=SPante {tracks}",
                  f"c=IN IP4 {addr}", "t=0 0", f"m=audio {5004+2*flow} RTP/AVP 96",
                  "a=rtpmap:96 L24/48000/8", "a=ptime:1", "a=sendonly", *clock]
         path = args.out / f"spante-{tracks}.sdp"

@@ -506,7 +506,7 @@ impl Worker {
         let policy = if args.meters {
             let grant = crate::schedule::LivePolicy::request();
             if grant.is_none() {
-                eprintln!("Spante scheduler fallback: interactive");
+                eprintln!("SPante scheduler fallback: interactive");
             }
             grant
         } else {
@@ -697,11 +697,12 @@ mod tests {
     fn paired_network_to_driver() {
         use std::io::Write;
         use std::process::{Command, Stdio};
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap();
-        let mut host = Command::new(root.join("out/driver-probe"))
-            .arg(root.join("out/Spante16.driver"))
+        let out_dir = std::path::PathBuf::from(
+            std::env::var_os("SPANTE_DRIVER_OUT")
+                .expect("run mac/build.sh in DriftNet to supply the driver and test host"),
+        );
+        let mut host = Command::new(out_dir.join("driver-probe"))
+            .arg(out_dir.join("Spante16.driver"))
             .arg("--frames")
             .stdin(Stdio::piped())
             .spawn()

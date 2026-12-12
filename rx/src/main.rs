@@ -11,7 +11,7 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 #[derive(Parser, Debug)]
-#[command(version,about="Receive Spante RTP/L24 audio",group(ArgGroup::new("sink").required(true).args(["output","live","null","list_devices"])))]
+#[command(version,about="Receive SPante RTP/L24 audio",group(ArgGroup::new("sink").required(true).args(["output","live","null","list_devices"])))]
 struct Args {
     /// Multicast group or local bind address (0.0.0.0 for unicast).
     #[arg(long, default_value = "239.16.0.16")]

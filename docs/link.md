@@ -1,4 +1,8 @@
-# Measuring the SP-16 link
+# Measuring the SPante link
+
+[DriftOS](https://github.com/hdslave/DriftOS) sends SPante audio from the SP-16.
+[DriftNet](https://github.com/hdslave/DriftNet) receives the two streams on
+the Mac and routes the tracks to the SPante 16 device.
 
 ## Automatic selection
 
@@ -136,7 +140,7 @@ spans 10.67 ms. A callback of 64 frames spans 1.33 ms.
 
 Start the sender with measurable audio on every track. Use a looping
 pattern, exercise the display and leave the device buffer fixed. From the
-Spante directory run the following command.
+repository root run the following command.
 
 ```sh
 python3 proof/tune.py --seconds 60 --repeat 2 --latencies 5 4 3 2
