@@ -333,13 +333,24 @@ impl Worker {
             // pushes the device sees half a packet more on average. Center
             // the queue left after a callback on the requested latency.
             let target = self.prime + quantum.saturating_sub(self.device_ms / 2);
-            // A delayed callback can drain several periods in quick
-            // succession. Give it 12 consecutive 1 ms packets above the
-            // high-water mark before discarding queued audio. No extra
-            // priming or allocation, and the hard capacity always wins.
+            // A delayed callback can drain several periods on waking.
+            // Count sustained backlog only while the device is servicing
+            // audio. Allow one packet of scheduling jitter. A full ring
+            // always resets, even if the callback has stopped entirely.
             let high =
                 !pending && quantum != 0 && fill > target * 2 + quantum.max(self.device_ms * 2);
-            self.over_target_ms = if high { self.over_target_ms + 1 } else { 0 };
+            let sustained = high
+                && now_us
+                    <= self
+                        .stats
+                        .next_callback_us
+                        .load(Ordering::Relaxed)
+                        .saturating_add(1000);
+            self.over_target_ms = if sustained {
+                self.over_target_ms + 1
+            } else {
+                0
+            };
             if !pending && !high && self.stats.frames.load(Ordering::Relaxed) > 0 {
                 // Frames on the healthy port that are held for the other
                 // half already count toward the reserve. Treating this as
@@ -916,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn brief_callback_pause_preserves_queued_tracks_but_a_real_backlog_resets() {
+    fn callback_pause_preserves_queued_tracks_but_a_real_backlog_resets() {
         for quantum in [48, 64, 128] {
             let (mut w, mut out) = pair(RATE, "5");
             let mut audio = vec![0.0; CH * quantum];
@@ -925,17 +936,17 @@ mod tests {
                 for flow in 0..2 {
                     net::test_packet(&mut w.timeline, flow, n);
                 }
-                w.pump().unwrap();
+                w.pump_with(u64::from(n) * 1000, |_, _, _| Ok(())).unwrap();
                 assert_eq!(w.overflow, 0, "packet {n}, quantum {quantum}");
                 due += MS;
                 // Model a timer that wakes late, then catches up without
                 // missing a single callback on the audio timeline.
-                if (200..214).contains(&n) {
+                if (200..214).contains(&n) || (300..334).contains(&n) {
                     continue;
                 }
                 while due >= quantum {
                     due -= quantum;
-                    out.drain(&mut audio, CH);
+                    out.drain_at(&mut audio, CH, u64::from(n) * 1000);
                     if n > 100 {
                         for frame in audio.chunks_exact(CH) {
                             for (c, x) in frame.iter().enumerate() {
@@ -951,11 +962,45 @@ mod tests {
                 for flow in 0..2 {
                     net::test_packet(&mut w.timeline, flow, n);
                 }
-                w.pump().unwrap();
+                w.pump_with(u64::from(n) * 1000, |_, _, _| Ok(())).unwrap();
+            }
+            assert_eq!(w.overflow, 0);
+            // The device resumes at normal speed without catching up.
+            // The excess delay must still be bounded.
+            for n in 435..450 {
+                for flow in 0..2 {
+                    net::test_packet(&mut w.timeline, flow, n);
+                }
+                w.pump_with(u64::from(n) * 1000, |_, _, _| Ok(())).unwrap();
+                due += MS;
+                while due >= quantum {
+                    due -= quantum;
+                    out.drain_at(&mut audio, CH, u64::from(n) * 1000);
+                }
             }
             assert_eq!(w.overflow, 1);
             assert_eq!(w.generation, 1);
         }
+    }
+
+    #[test]
+    fn stopped_callback_never_exceeds_ring_capacity() {
+        let (mut w, mut out) = pair(RATE, "5");
+        let mut audio = [0.0; MS * CH];
+        for n in 0..80 {
+            for flow in 0..2 {
+                net::test_packet(&mut w.timeline, flow, n);
+            }
+            w.pump_with(u64::from(n) * 1000, |_, _, _| Ok(())).unwrap();
+            if n < 20 {
+                out.drain_at(&mut audio, CH, u64::from(n) * 1000);
+            }
+            if w.overflow > 0 {
+                assert!((64..=66).contains(&n), "packet {n}");
+                return;
+            }
+        }
+        panic!("missing hard capacity reset");
     }
 
     #[test]

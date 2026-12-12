@@ -158,9 +158,10 @@ select a specific output. Check the sender's shutdown report separately.
   frames awaiting assembly, and `ratio` is the device-to-network rate ratio
   including drift correction. `under` counts short callbacks after priming.
   `overflow` is a queue reset to shed excess latency. A soft limit has
-  to be exceeded for 12 consecutive 1 ms packets so a delayed callback
-  can catch up. A full ring still triggers immediate recovery. The grace
-  period adds no delay to normal playout.
+  to be exceeded for 12 consecutive 1 ms packets while the device is
+  servicing callbacks. A delayed callback can catch up when it resumes.
+  A full ring always triggers immediate recovery. This adds no buffering
+  to normal playout.
 - Normal clock correction stays within ±0.1%. If the smoothed queue error
   exceeds 1.5 ms, the receiver can lower the conversion ratio by up to
   0.98% or raise it by up to 1% to protect continuity. This can affect pitch.
