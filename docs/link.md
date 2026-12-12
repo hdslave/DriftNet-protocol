@@ -85,13 +85,19 @@ pairs immediately. Capture reports a failure if packets were late,
 a gap needed silence or the stream reset. The partial file is retained.
 A missing half becomes silence on only those eight tracks when its reorder
 window expires. After three consecutive losses on the same port, the receiver
-keeps one packet for the staggered return. A recovered pair restores the
-normal window. The clock controller counts audio held for an absent partner
-toward the reserve to avoid pitch changes on the surviving channels.
-Out-of-date packets are discarded. Discontinuities have a bounded memory cost.
-In paired mode the receiver rejects an off-grid
-timestamp and remembers the previous source IDs for 100 ms across a source
-change so delayed packets cannot mix adjacent takes during that interval.
+keeps one packet for the staggered return. A complete pair restores normal
+reordering. If the returning port is behind, a valid packet that missed
+the shortened window but falls within the configured reserve also reopens
+the normal window for subsequent packets. The expired packet is discarded.
+This lets either group recover while the other eight keep playing.
+The clock controller counts frames waiting for their partner even after a
+complete pair leaves the queue. This keeps a steady delay between ports
+from driving the sample rate correction.
+
+Discontinuities have a bounded memory cost. In paired mode the receiver
+rejects an off-grid timestamp and remembers the previous source IDs for
+100 ms across a source change so delayed packets from the previous session
+cannot mix adjacent takes during that interval.
 All tracks go through the same rate converter and
 clock correction. A lock-free ring separates it from CoreAudio.
 

@@ -1,8 +1,22 @@
-# Spante for Mac · 0.3.1
+# Spante for Mac · 0.3.2
 
 Record 16 separate mono tracks from a TORAIZ SP-16 in a Mac DAW over
 Ethernet. One installer includes the receiver and its **Spante 16** virtual
 audio device. A single SP-16 can feed one Mac in Auto mode.
+
+## Updating from 0.3.1
+
+If you already use **SPANTE 16 TRACKS** in DriftOS, only the Mac needs
+this update. Quit Spante and your DAW. Install the new package over the
+previous version and restart the Mac once. Keep your existing track
+assignments. In Finder select **Applications → Spante**, press **Command-I**
+and confirm version 0.3.2.
+
+This update fixes an issue that could leave tracks 1–8 or 9–16 silent
+after a network interruption. The receiver can now resume a returning
+group that trails the other group within the selected reserve. Audio
+lost during an interruption cannot be recovered. Check the recording
+before continuing a take.
 
 ## Before installing
 
@@ -24,8 +38,8 @@ audio device. A single SP-16 can feed one Mac in Auto mode.
 
 ## Install once
 
-1. Download **Spante-0.3.1-macOS-arm64.pkg** and **SHA256SUMS.txt** from
-   [the Spante 0.3.1 release](https://github.com/hdslave/Spante/releases/tag/v0.3.1).
+1. Download **Spante-0.3.2-macOS-arm64.pkg** and **SHA256SUMS.txt** from
+   [the Spante 0.3.2 release](https://github.com/hdslave/Spante/releases/tag/v0.3.2).
    Choose the package under Assets. The source archives contain code.
 2. To check the download, open Terminal and run the commands below if the
    file is in Downloads. Compare the complete result with the package entry
@@ -33,7 +47,7 @@ audio device. A single SP-16 can feed one Mac in Auto mode.
 
    ```sh
    cd ~/Downloads
-   shasum -a 256 Spante-0.3.1-macOS-arm64.pkg
+   shasum -a 256 Spante-0.3.2-macOS-arm64.pkg
    ```
 
 3. Save your work and quit audio apps. Open the package in Finder, follow
@@ -94,7 +108,7 @@ See [Image-Line’s audio settings](https://www.image-line.com/fl-studio-learnin
 | **WAITING FOR IP** | Check the DHCP server and cable. Auto tries the system address first. On a unit with the system DHCP client available it can add a temporary wired address. Without a working DHCP path both devices need usable addresses on the same subnet. |
 | **Spante 16** missing | Restart the Mac after installing and click **Refresh devices**. Verify the device in Audio MIDI Setup. Use **Silent test** with a stereo device to check network audio without playing it. This test cannot verify a DAW input. |
 | Meters in Spante only | Confirm the DAW input, sample rate, permission and record arming. Check mono input numbering. Change **Silent test** to **DAW · 16 channels** before recording. |
-| Tracks 1–8 or 9–16 missing | Check UDP 5004 for tracks 1–8 and UDP 5006 for tracks 9–16. Spante keeps receiving the available half and displays the missing port. |
+| Tracks 1–8 or 9–16 missing | Check UDP 5004 for tracks 1–8 and UDP 5006 for tracks 9–16. Spante keeps the other eight tracks playing. When the connection returns, check that the warning clears and all playing tracks show meter activity. |
 | Cannot connect or port busy | Quit duplicate receivers and stop any other Mac using this unit. Allow four seconds for an abandoned session to expire. If both audio ports stay silent for seven seconds, select the unit again. |
 | No way to change the sampler setting | A `spante=` launch override locks the DriftOS setting. Remove it from the launch configuration to restore menu control. |
 | Gaps or increasing counters | Use wired Ethernet, close unnecessary workloads and increase the reserve. Check the timing section below. |
@@ -124,11 +138,19 @@ track. The virtual device matches writes and reads by sample position and
 returns silence for an unwritten position. Its storage for past sample
 positions does not impose a fixed playback delay.
 
-Try 5 ms first. Check the counters throughout a busy take. Use 8 or 12 ms
-if necessary. Try a smaller buffer only after repeatable clean runs.
-A scheduling stall longer than the available audio can cause a gap at any
-setting. Stop and restart to clear cumulative counters. See the
-[measurement guide](https://github.com/hdslave/Spante/blob/v0.3.1/docs/link.md) for clock and packet diagnostics.
+Try **5 ms** first. Check the counters throughout a busy take. If you
+hear gaps, try **8 ms**, then **12 ms**. If those settings still produce
+underruns, try **20 ms** to prioritize recording continuity. Each increase
+adds monitoring delay. In a loopback test with one group trailing by
+2.5 ms and an additional 11 ms sender pause, only 20 ms stayed free of
+underruns among these four settings. Your equipment may behave differently.
+
+Try a shorter reserve only after repeatable clean runs. A scheduling
+stall longer than the available audio can cause a gap at any setting.
+**GAP FRAMES** and **LATE** are cumulative for the current stream.
+After recovery, check whether they keep increasing. Stop and restart to
+clear the counters. See the
+[measurement guide](https://github.com/hdslave/Spante/blob/v0.3.2/docs/link.md) for clock and packet diagnostics.
 
 ## What gets installed and how to remove it
 

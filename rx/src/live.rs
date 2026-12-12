@@ -265,11 +265,14 @@ impl Worker {
                 // Once three successive packets on one port really missed
                 // their deadlines, stop waiting a full reserve for that
                 // port on every tick. Keep one packet for the staggered
-                // return. A complete pair restores normal reordering.
-                let absent = self
-                    .timeline
-                    .missing_half()
-                    .is_some_and(|flow| self.missing_run[flow] >= 3);
+                // return. A returning port may lag by more than one tick.
+                // Reopen the full window on its first valid late packet.
+                let absent = self.timeline.missing_half().is_some_and(|flow| {
+                    if self.timeline.take_late_return(flow, self.budget) {
+                        self.missing_run[flow] = 0;
+                    }
+                    self.missing_run[flow] >= 3
+                });
                 let budget = if absent { 2 * MS } else { self.budget };
                 if self.timeline.depth() < budget {
                     break;
@@ -352,10 +355,10 @@ impl Worker {
                 0
             };
             if !pending && !high && self.stats.frames.load(Ordering::Relaxed) > 0 {
-                // Frames on the healthy port that are held for the other
-                // half already count toward the reserve. Treating this as
-                // clock drift pitch-shifts the surviving tracks twice.
-                let held = if incomplete.is_some() {
+                // Count the part of the reserve still in the reorder queue,
+                // even when the current pair is complete. A fixed timing
+                // difference between ports is not device clock drift.
+                let held = if incomplete.is_some() || self.timeline.waiting_for_partner() {
                     self.timeline.depth().min(self.budget - MS)
                 } else {
                     0
@@ -1040,6 +1043,50 @@ mod tests {
                 assert_eq!((w.overflow, w.catchup_ms, w.timeline.late), (0, 0, 0));
                 assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
                 assert_eq!(w.missing_run, [0; 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_returning_flow_can_lag_behind_the_surviving_tracks() {
+        for delayed in 0..2 {
+            for (reserve, delay) in [(5, 2), (5, 3), (8, 5), (12, 8)] {
+                for quantum in [48, 64, 128, 512] {
+                    let (mut w, mut out) = pair(RATE, &reserve.to_string());
+                    let mut audio = vec![0.0; CH * quantum];
+                    let mut due = 0;
+                    for n in 0..2500 {
+                        let now = u64::from(n) * 1000;
+                        net::test_packet(&mut w.timeline, 1 - delayed, n);
+                        w.pump_with(now, |_, _, _| Ok(())).unwrap();
+                        if n < 400 || n >= 1000 + delay {
+                            let stamp = if n < 400 { n } else { n - delay };
+                            net::test_packet(&mut w.timeline, delayed, stamp);
+                            w.pump_with(now + 200, |_, _, _| Ok(())).unwrap();
+                        }
+                        due += MS;
+                        while due >= quantum {
+                            due -= quantum;
+                            out.drain_at(&mut audio, CH, now + 300);
+                            if n > 100 {
+                                for frame in audio.chunks_exact(CH) {
+                                    for (c, sample) in frame.iter().enumerate() {
+                                        if c / 8 != delayed || n > 1100 {
+                                            assert!(
+                                                (sample - (c + 1) as f32 / 128.0).abs() < 0.0001,
+                                                "channel {c} at {n} ms, delay {delay}, quantum {quantum}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
+                    assert_eq!((w.overflow, w.catchup_ms, w.timeline.restarts), (0, 0, 0));
+                    assert!(w.timeline.late <= u64::from(delay));
+                    assert_eq!(w.timeline.missing, (600 + w.timeline.late) * MS as u64);
+                }
             }
         }
     }

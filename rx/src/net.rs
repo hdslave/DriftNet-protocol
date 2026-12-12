@@ -220,6 +220,7 @@ pub fn ready() -> io::Result<()> {
 struct Source {
     ssrc: Option<u32>,
     last: Option<(u16, u32, Instant)>,
+    last_late_ts: Option<u32>,
 }
 
 // Absolute deviation of the observed inter-packet interval from the RTP interval.
@@ -308,6 +309,20 @@ impl Timeline {
 
     pub fn early_tail(&self) -> bool {
         self.split && self.frames.back().is_some_and(|slot| slot.mask == 1)
+    }
+
+    // A late packet proves that its port has returned. Only signal once
+    // and only within the normal reserve. Never play it after its deadline.
+    pub fn take_late_return(&mut self, flow: usize, budget: usize) -> bool {
+        self.sources[flow]
+            .last_late_ts
+            .take()
+            .zip(self.cursor)
+            .is_some_and(|(ts, cursor)| (cursor.wrapping_sub(ts) as usize) < budget)
+    }
+
+    pub fn waiting_for_partner(&self) -> bool {
+        self.split && self.frames.back().is_some_and(|s| s.mask != 3)
     }
 
     pub fn missing_half(&self) -> Option<usize> {
@@ -423,11 +438,15 @@ impl Timeline {
             } else {
                 self.late += 1;
                 if offset <= -(count as i32) {
+                    if self.split {
+                        self.sources[f].last_late_ts = Some(ts);
+                    }
                     return;
                 }
             }
         }
         let source = &mut self.sources[f];
+        source.last_late_ts = None;
         source.ssrc = Some(ssrc);
         if let Some((prev, stamp, t)) = source.last {
             if seq == prev.wrapping_add(1) {
@@ -669,6 +688,26 @@ mod tests {
         }
         send(&mut q, 0, 1, 1, 48, 0x40);
         assert_eq!((q.depth(), q.late, q.missing), (0, 1, 48));
+    }
+
+    #[test]
+    fn only_a_recent_valid_packet_reopens_its_own_port_across_wrap() {
+        let mut q = Timeline::new(true);
+        let before = u32::MAX - 47;
+        send(&mut q, 0, 1, 0, before, 16);
+        for _ in 0..MS {
+            q.pop();
+        }
+        send(&mut q, 1, 2, 1, before - 1, 32);
+        assert!(!q.take_late_return(1, 5 * MS));
+        send(&mut q, 1, 2, 1, before - 240, 32);
+        assert!(!q.take_late_return(1, 5 * MS));
+        send(&mut q, 1, 2, 1, before, 32);
+        assert!(!q.take_late_return(0, 5 * MS));
+        assert!(q.take_late_return(1, 5 * MS));
+        assert!(!q.take_late_return(1, 5 * MS));
+        assert_eq!(q.depth(), 0);
+        assert_eq!((q.invalid, q.late), (1, 2));
     }
 
     #[test]
