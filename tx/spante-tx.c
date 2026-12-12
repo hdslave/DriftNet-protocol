@@ -64,11 +64,14 @@ int main(int argc, char **argv) {
   const char *refpath = NULL;
   int port = 0, secs = 20, fpp = 24, ttl = 1, opt;
   int port_set = 0;
-  int split = 0, periodic = 0;
-  while ((opt = getopt(argc, argv, "Rsg:p:d:f:t:r:")) != -1) {
+  int split = 0, periodic = 0, gap = 0;
+  while ((opt = getopt(argc, argv, "RGsg:p:d:f:t:r:")) != -1) {
     switch (opt) {
     case 'R':
       periodic = 1;
+      break;
+    case 'G':
+      gap = 1;
       break;
     case 's':
       split = 1;
@@ -93,13 +96,13 @@ int main(int argc, char **argv) {
       refpath = optarg;
       break;
     default:
-      fprintf(stderr, "usage: spante-tx [-R] [-s] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
+      fprintf(stderr, "usage: spante-tx [-R] [-G] [-s] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
       return 1;
     }
   }
 
-  if (periodic && (!split || refpath)) {
-    fprintf(stderr, "-R needs -s without a reference file\n");
+  if ((periodic || gap) && (!split || refpath)) {
+    fprintf(stderr, "-R and -G need -s without a reference file\n");
     return 1;
   }
 #ifndef __APPLE__
@@ -168,7 +171,7 @@ int main(int argc, char **argv) {
 #endif
   uint64_t max_late = 0, t0 = now_ns();
   long total_frames = (long)secs * RATE;
-  long sent_frames = 0, late = 0, npkt = 0;
+  long sent_frames = 0, late = 0, npkt = 0, skipped = 0;
   while (sent_frames < total_frames) {
     int n = fpp;
     if (sent_frames + n > total_frames)
@@ -230,7 +233,11 @@ int main(int argc, char **argv) {
       if (second > trailing + max_late)
         max_late = second - trailing;
       dst.sin_port = htons((uint16_t)(port + 2));
-      w = sendto(fd, upper, hi, 0, (struct sockaddr *)&dst, sizeof(dst));
+      /* Suppress tracks 9–16 from second 4 to 13 for recovery tests. */
+      if (gap && sent_frames >= 4 * RATE && sent_frames < 13 * RATE)
+        skipped++;
+      else
+        w = sendto(fd, upper, hi, 0, (struct sockaddr *)&dst, sizeof(dst));
     }
     if (w < 0) {
       perror("sendto");
@@ -245,6 +252,6 @@ int main(int argc, char **argv) {
     return 1;
   }
   fprintf(stderr, "tx: worst scheduled send %llu us late\n", (unsigned long long)(max_late / 1000));
-  fprintf(stderr, "tx: %ld packets, %ld frames, %ld late\n", npkt * (1 + split), sent_frames, late);
+  fprintf(stderr, "tx: %ld packets, %ld frames, %ld late\n", npkt * (1 + split) - skipped, sent_frames, late);
   return 0;
 }

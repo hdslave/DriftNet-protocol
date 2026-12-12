@@ -25,6 +25,14 @@ struct Stats {
     stream_error: AtomicBool,
 }
 
+impl Stats {
+    // The callback updates this deadline even while outputting silence.
+    // A stalled audio device must not hold a discovery lease indefinitely.
+    fn callback_stalled(&self, now_us: u64) -> bool {
+        now_us.saturating_sub(self.next_callback_us.load(Ordering::Relaxed)) > 2_000_000
+    }
+}
+
 struct Output {
     start: Instant,
     rate: u32,
@@ -157,6 +165,7 @@ struct Worker {
     prime: usize,
     device_ms: usize,
     budget: usize,
+    missing_run: [u8; 2],
     base: f64,
     correction: f64,
     filtered: f64,
@@ -212,6 +221,7 @@ impl Worker {
                 prime,
                 device_ms,
                 budget: args.latency_ms as usize * MS,
+                missing_run: [0; 2],
                 base,
                 correction: 0.0,
                 filtered: 0.0,
@@ -231,6 +241,7 @@ impl Worker {
             .generation
             .store(self.generation, Ordering::Release);
         self.asrc.reset();
+        self.missing_run = [0; 2];
         self.filtered = 0.0;
         self.correction = 0.0;
     }
@@ -248,13 +259,22 @@ impl Worker {
         let mut retried = false;
         while self.timeline.depth() >= MS {
             if !self.timeline.complete(MS) {
-                if self.timeline.depth() < self.budget {
+                // Once three successive packets on one port really missed
+                // their deadlines, stop waiting a full reserve for that
+                // port on every tick. Keep one packet for the staggered
+                // return. A complete pair restores normal reordering.
+                let absent = self
+                    .timeline
+                    .missing_half()
+                    .is_some_and(|flow| self.missing_run[flow] >= 3);
+                let budget = if absent { 2 * MS } else { self.budget };
+                if self.timeline.depth() < budget {
                     break;
                 }
                 // N packets span N-1 ms. Allow a late half a fraction of the
                 // final millisecond only if there is still time before output.
                 // Never delay a healthy pair, a full gap or both ports.
-                if !retried && self.timeline.depth() == self.budget {
+                if !absent && !retried && self.timeline.depth() == self.budget {
                     if let Some(flow) = self.timeline.missing_half() {
                         let next = self.stats.next_callback_us.load(Ordering::Relaxed);
                         // A callback already covered by the ring does not
@@ -287,6 +307,14 @@ impl Worker {
                     continue;
                 }
             }
+            let incomplete = self.timeline.missing_half();
+            for (index, run) in self.missing_run.iter_mut().enumerate() {
+                *run = if incomplete == Some(index) {
+                    run.saturating_add(1)
+                } else {
+                    0
+                };
+            }
             for i in 0..MS {
                 for (c, x) in self.timeline.pop().into_iter().enumerate() {
                     self.input[c][i] = x;
@@ -303,7 +331,16 @@ impl Worker {
             // the queue left after a callback on the requested latency.
             let target = self.prime + quantum.saturating_sub(self.device_ms / 2);
             if !pending && self.stats.frames.load(Ordering::Relaxed) > 0 {
-                let error = (fill as f64 - target as f64 + quantum as f64 * 0.5) / self.base;
+                // Frames on the healthy port that are held for the other
+                // half already count toward the reserve. Treating this as
+                // clock drift pitch-shifts the surviving tracks twice.
+                let held = if incomplete.is_some() {
+                    self.timeline.depth().min(self.budget - MS)
+                } else {
+                    0
+                };
+                let error =
+                    (fill as f64 - target as f64 + quantum as f64 * 0.5) / self.base + held as f64;
                 self.filtered += (error - self.filtered) * 0.01;
                 // Normal drift stays within 1000 ppm. The 100 ms
                 // filter smooths the callback sawtooth. A sustained
@@ -427,6 +464,15 @@ impl Worker {
             })?;
             if let Some(tx) = monitor.as_mut() {
                 if report.elapsed() >= Duration::from_millis(50) {
+                    if start.elapsed() > Duration::from_secs(2)
+                        && self
+                            .stats
+                            .callback_stalled(self.start.elapsed().as_micros() as u64)
+                    {
+                        return Err(io::Error::other(
+                            "Audio device stopped responding. Refresh devices and reconnect.",
+                        ));
+                    }
                     self.publish(tx)?;
                     report = Instant::now();
                 }
@@ -656,6 +702,17 @@ mod tests {
     }
 
     #[test]
+    fn silent_output_is_alive_until_callbacks_stop() {
+        let (w, mut out) = pair(RATE, "5");
+        assert!(w.stats.callback_stalled(2_000_001));
+        let mut buf = [1.0; CH * 48];
+        out.drain_at(&mut buf, CH, 3_000_000);
+        assert!(buf.iter().all(|x| *x == 0.0));
+        assert!(!w.stats.callback_stalled(5_001_000));
+        assert!(w.stats.callback_stalled(5_001_001));
+    }
+
+    #[test]
     fn slow_or_closed_meter_reader_cannot_stall_the_receiver() {
         let (mut worker, _) = pair(RATE, "5");
         let (mut tx, mut rx) = RingBuffer::new(1);
@@ -849,6 +906,47 @@ mod tests {
             assert!(w.catchup_ms > 0);
             assert!(peak < 4.0 * MS as f64);
             assert!(w.filtered.abs() < MS as f64);
+        }
+    }
+
+    #[test]
+    fn sustained_loss_on_either_port_keeps_the_other_in_tune_and_recovers() {
+        for missing in 0..2 {
+            for quantum in [64, 128, 512] {
+                let (mut w, mut out) = pair(RATE, "5");
+                let mut audio = vec![0.0; CH * quantum];
+                let mut due = 0;
+                for n in 0..3500 {
+                    for flow in 0..2 {
+                        if flow == missing && (500..2500).contains(&n) {
+                            continue;
+                        }
+                        net::test_packet(&mut w.timeline, flow, n);
+                        w.pump().unwrap();
+                    }
+                    due += MS;
+                    while due >= quantum {
+                        due -= quantum;
+                        out.drain_at(&mut audio, CH, u64::from(n) * 1000);
+                        if n > 100 {
+                            let healthy = (1 - missing) * 8;
+                            for frame in audio.chunks_exact(CH) {
+                                assert!(
+                                    (frame[healthy] - (healthy + 1) as f32 / 128.0).abs() < 0.0001
+                                );
+                                if n > 2600 {
+                                    let c = missing * 8;
+                                    assert!((frame[c] - (c + 1) as f32 / 128.0).abs() < 0.0001);
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(w.timeline.missing, 2000 * MS as u64);
+                assert_eq!((w.overflow, w.catchup_ms, w.timeline.late), (0, 0, 0));
+                assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
+                assert_eq!(w.missing_run, [0; 2]);
+            }
         }
     }
 

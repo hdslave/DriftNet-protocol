@@ -1,6 +1,6 @@
 [package]
 name = "spante-rx"
-version = "0.1.0"
+version = "0.3.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Spante 16-track RTP L24 receiver for file capture and live monitoring"

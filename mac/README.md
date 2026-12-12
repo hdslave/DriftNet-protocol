@@ -1,63 +1,111 @@
-# Spante for Mac
+# Spante for Mac · 0.3.1
 
-The package installs two parts of the same application.
+Record 16 separate mono tracks from a TORAIZ SP-16 in a Mac DAW over
+Ethernet. One installer includes the receiver and its **Spante 16** virtual
+audio device. A single SP-16 can feed one Mac in Auto mode.
 
-| Installed item | Purpose |
-| --- | --- |
-| `/Applications/Spante.app` | Receives paired Ethernet audio and shows channel levels and timing. The receiver runs as an embedded helper while the route is active. |
-| `/Library/Audio/Plug-Ins/HAL/Spante16.driver` | Publishes one CoreAudio device with 16 outputs feeding 16 inputs at 48 kHz. |
+## Before installing
 
-No background service, third-party loopback utility, kernel extension or
-network access from the audio driver is required. The installer includes no
-scripts that restart audio or change system defaults. Installing the shared
-device requires local administrator approval. Restart macOS before using
-the device, then click **Refresh devices** if needed. Local builds are ad hoc
-signed and the package is unsigned. System policy can prevent loading them.
+- Use an **Apple silicon Mac with macOS 14 or newer** for the downloadable
+  package. Check **Apple menu → About This Mac**. The package is arm64.
+- Use a [DriftOS build with Spante Auto](https://github.com/hdslave/DriftOS)
+  on the SP-16. Check for **UTILITY → AUDIO → NETWORK AUDIO → SPANTE 16 TRACKS**.
+  If the row is absent, the sampler build lacks this feature. Installing
+  the Mac package does not change your sampler. Stock SP-16 software
+  cannot send these streams.
+- Use one trusted wired LAN with both devices on the same IPv4 subnet.
+  A router with DHCP is the simplest starting point. Use a USB Ethernet
+  adapter if your Mac needs one. Wi-Fi can add jitter or filter discovery.
+  Audio is unencrypted. Any local peer that completes the handshake can
+  request it. Use **OFF** on shared networks.
+- This hardware preview has passed software tests. A physical SP-16,
+  installation into the system audio service, live DAW recording and
+  one-way latency still need verification. Test before a session.
 
-## Recording
+## Install once
 
-1. Connect the SP-16 and Mac to the same trusted IPv4 subnet. Use Ethernet
-   on both for consistent timing. In a compatible DriftOS build, **UTILITY →
-   AUDIO → NETWORK AUDIO → SPANTE 16 TRACKS** defaults to **AUTO**.
-2. Open **Spante** and allow local network access. Under **Auto**, select
-   the SP-16. With **Spante 16** and the current device buffer the stream
-   starts immediately. A different output or buffer requires **Start routing**.
-   The meters show network audio before conversion.
-3. Choose **Spante 16** for the DAW input and your physical interface for
-   monitoring. Use 48 kHz and arm separate mono tracks with inputs 1–16.
-   Grant audio input access to the DAW if prompted. Do not send the master
-   back to the virtual device. Other applications playing into the virtual
-   device will be mixed into the recording.
-4. For a DAW with a single device selector, use a macOS aggregate device
-   containing Spante 16 and the monitoring interface. Set both to 48 kHz
-   and check how the aggregate numbers its input channels. Keep Spante
-   itself pointed at Spante 16.
+1. Download **Spante-0.3.1-macOS-arm64.pkg** and **SHA256SUMS.txt** from
+   [the Spante 0.3.1 release](https://github.com/hdslave/Spante/releases/tag/v0.3.1).
+   Choose the package under Assets. The source archives contain code.
+2. To check the download, open Terminal and run the commands below if the
+   file is in Downloads. Compare the complete result with the package entry
+   in SHA256SUMS.txt. A mismatch means you should stop and download again.
+
+   ```sh
+   cd ~/Downloads
+   shasum -a 256 Spante-0.3.1-macOS-arm64.pkg
+   ```
+
+3. Save your work and quit audio apps. Open the package in Finder, follow
+   Installer and approve the shared device with an administrator account.
+   The installer is **unsigned and unnotarized**. The app and device have
+   local ad hoc signatures. macOS may block installation or loading. Only
+   proceed if you trust the source and your Mac permits it. Keep system
+   protections enabled. See [Apple’s guidance on downloaded apps](https://support.apple.com/en-us/102445).
+4. Restart macOS once. In **Applications → Utilities → Audio MIDI Setup**,
+   open the Audio Devices window and check for **Spante 16** with 16 input
+   and 16 output channels at 48,000 Hz. Leave your usual speakers or audio
+   interface as the Mac output.
+
+## Connect and record
+
+1. Plug the SP-16 and Mac into the same router or switch. On the sampler,
+   leave **SPANTE 16 TRACKS** on **AUTO**. **DESTINATION** should show
+   **DISCOVERABLE** when ready. A unit with no usable IP address can take
+   a few extra seconds while it requests one.
+2. Open **Applications → Spante**. Allow local network access if prompted.
+   Keep **DAW · 16 channels**, **Spante 16**, **5 ms** reserve and **Current**
+   device buffer. Under **Auto**, choose the SP-16. Selecting it starts the
+   stream. With a manually chosen output or buffer, press **Start routing**.
+3. Play a pattern. Look for **Routing**, an increasing **PAIRS** count and
+   meter activity on the playing tracks. Each network track is the average
+   of its post-fader left and right channels. Master effects and send
+   returns are excluded. Global mute affects all tracks.
+4. In your DAW select **Spante 16** as the **input**, and your physical
+   interface or headphones as the **output**. Set the session to **48 kHz**.
+   Grant the DAW audio input access if prompted. Never route a DAW master
+   or monitor mix back to Spante 16. Other apps playing to this virtual
+   device can enter the recording.
+5. Create 16 mono audio tracks. Set track 1 to mono input 1, track 2 to
+   mono input 2 and continue through input 16. Enable each mono input in
+   the DAW settings if necessary. Arm the tracks and leave Spante open.
+6. Solo one SP-16 track at a time and check the matching DAW meter. Play
+   all 16 for a minute, make a short recording and check it before a take.
+   Click **Stop** in Spante when finished. After a reboot or address change,
+   select the SP-16 again.
+
+If your DAW has a single device selector, use **Audio MIDI Setup → Audio
+Devices → + → Create Aggregate Device**. Include Spante 16 and your
+monitoring interface. Match both sample rates to 48 kHz, choose a reliable
+clock source and configure drift correction for the unsynchronized devices
+using [Apple’s aggregate settings guide](https://support.apple.com/guide/audio-midi-setup/ams094c7edb4/mac).
+Select the aggregate in the DAW. Check its input numbering and route the
+master to the physical output pair. Leave the Spante app on **Spante 16**.
 
 In FL Studio, use the input and output selectors under **Audio settings**.
-Use each Mixer insert's mono input menu for a separate track.
-See [Image-Line's audio settings](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/envsettings_audio.htm).
+Use each Mixer insert’s mono input menu for a separate track.
+See [Image-Line’s audio settings](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/envsettings_audio.htm).
 
-## Finding the SP-16
+## Troubleshooting
 
-Auto needs UDP 52167 for discovery and control and UDP 5004 and 5006 for
-audio. Check [local network access](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
-and firewall permissions if the unit is missing. Guest Wi-Fi, separate
-VLANs and some access points block broadcasts. Use a trusted LAN. Any
-local peer that can complete the handshake can request the stream.
-There is no encryption or user authentication.
+| Symptom | What to check |
+| --- | --- |
+| No SP-16 appears | Check **AUTO**, both Ethernet links, and **System Settings → Privacy & Security → Local Network → Spante** where available. See [Apple’s local network guide](https://support.apple.com/guide/mac-help/mchla4f49138/mac). Allow UDP 52167 for discovery and control. Guest networks, separate VLANs and client isolation can block broadcasts. |
+| **WAITING FOR IP** | Check the DHCP server and cable. Auto tries the system address first. On a unit with the system DHCP client available it can add a temporary wired address. Without a working DHCP path both devices need usable addresses on the same subnet. |
+| **Spante 16** missing | Restart the Mac after installing and click **Refresh devices**. Verify the device in Audio MIDI Setup. Use **Silent test** with a stereo device to check network audio without playing it. This test cannot verify a DAW input. |
+| Meters in Spante only | Confirm the DAW input, sample rate, permission and record arming. Check mono input numbering. Change **Silent test** to **DAW · 16 channels** before recording. |
+| Tracks 1–8 or 9–16 missing | Check UDP 5004 for tracks 1–8 and UDP 5006 for tracks 9–16. Spante keeps receiving the available half and displays the missing port. |
+| Cannot connect or port busy | Quit duplicate receivers and stop any other Mac using this unit. Allow four seconds for an abandoned session to expire. If both audio ports stay silent for seven seconds, select the unit again. |
+| No way to change the sampler setting | A `spante=` launch override locks the DriftOS setting. Remove it from the launch configuration to restore menu control. |
+| Gaps or increasing counters | Use wired Ethernet, close unnecessary workloads and increase the reserve. Check the timing section below. |
 
-DriftOS sends one short announcement per second while available. The app
-waits for its audio device and both sockets, then confirms the selected
-unit by unicast. The sender streams to one Mac. The Mac filters both audio
-ports by source IP. Stop releases the connection. A lost Mac expires after
-four seconds without renewal. Select the unit again after a reboot or
-address change. Use **OFF** on the SP-16 to disable discovery and audio.
-
-For manual routing, select **Mac IP** in Spante. In DriftOS select **OFF**,
-enter the four numbers from the Mac's Ethernet interface and switch to
-**MAC IP**. Alternatively, choose **Multicast** at both ends and select
-the wired interface on the Mac. Click **Start routing**. A launch override
-such as `spante=off` locks the DriftOS setting until removed.
+If only discovery is blocked, choose **Mac IP** in Spante. Select the Mac’s
+Ethernet interface. In DriftOS choose **OFF**, enter its address in **MAC IP
+1–4**, then select **MAC IP**. Alternatively choose **Multicast** on both
+ends for 239.16.0.16 and select the wired interface in Spante. Click **Start
+routing**. Both manual modes need a working IP configuration and transmit
+until disabled on the SP-16. Switch the sampler back to **AUTO** or **OFF**
+after use.
 
 ## Latency and recovery
 
@@ -80,9 +128,23 @@ Try 5 ms first. Check the counters throughout a busy take. Use 8 or 12 ms
 if necessary. Try a smaller buffer only after repeatable clean runs.
 A scheduling stall longer than the available audio can cause a gap at any
 setting. Stop and restart to clear cumulative counters. See the
-[measurement guide](../docs/link.md) for clock and packet diagnostics.
+[measurement guide](https://github.com/hdslave/Spante/blob/v0.3.1/docs/link.md) for clock and packet diagnostics.
 
-## Verification and removal
+## What gets installed and how to remove it
+
+| Installed item | Purpose |
+| --- | --- |
+| `/Applications/Spante.app` | Native receiver with an embedded helper that runs while connected. |
+| `/Library/Audio/Plug-Ins/HAL/Spante16.driver` | The shared Spante 16 CoreAudio device. Networking stays in the receiver. |
+
+No third-party audio router or login service is needed. The package has
+no installation scripts that restart audio or change the default device.
+To uninstall, quit Spante and all audio apps. In Finder use **Go → Go to
+Folder** to locate the two paths above. Move only those two items to the
+Trash, approve the driver removal if prompted, and restart the Mac. Remove
+any aggregate you created for Spante in Audio MIDI Setup if no longer needed.
+
+## Developer checks
 
 - `mac/build.sh` builds for the current Mac architecture, tests the actual
   driver bundle in a local host and runs a simulated receive-to-driver path.
@@ -91,14 +153,11 @@ setting. Stop and restart to clear cumulative counters. See the
   generated tones, local discovery on UDP 52167 and media on UDP
   5004/5006. It checks selection, renewals, meter activity, Stop and helper
   restart. Use `--stall-ui` to hold the test UI for 4.5 seconds. Stop other
-  Spante receivers first. The test source requests
-  periodic scheduling. Append `--ordinary-source` to exercise a normal
+  Spante receivers first. Use `mac/test.sh 5 --flow-gap` to suppress
+  the upper eight tracks for nine seconds and verify their return.
+  The test source requests periodic scheduling. Append `--ordinary-source` to exercise a normal
   user-interactive sender. No device buffer setting is changed.
 - After installation, verify the actual DAW input with a known 16-track
   project, first one track at a time and then together. Confirm that
   muting one strip silences only its matching DAW channel. Measure one-way
   latency against a recording clock shared by the reference and return.
-
-Quit Spante and audio applications before removing both installed items
-listed above. Restart macOS for CoreAudio to reload its devices.
-See [Apple's Audio Server plug-in guide](https://developer.apple.com/documentation/coreaudio/creating-an-audio-server-driver-plug-in).

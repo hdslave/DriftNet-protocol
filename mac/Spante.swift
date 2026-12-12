@@ -50,6 +50,7 @@ struct Content: View {
             if bridge.route.input == .auto { return bridge.samplers.isEmpty ? "Searching" : "Ready" }
             return "Stopped"
         }
+        if bridge.missingPort != nil { return "8 tracks missing" }
         if !bridge.receiving { return "Waiting for audio" }
         return daw ? "Routing" : "Testing silently"
     }
@@ -72,7 +73,7 @@ struct Content: View {
             Text("Spante").font(.system(size: 26, weight: .bold))
             Text("SP-16  /  MAC").font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(muted)
             Spacer()
-            Circle().fill(bridge.receiving ? mint : bridge.running ? .orange : .gray).frame(width: 8, height: 8)
+            Circle().fill(bridge.receiving && bridge.missingPort == nil ? mint : bridge.running ? .orange : .gray).frame(width: 8, height: 8)
             Text(status).font(.system(size: 13, weight: .medium))
             Button {
                 if bridge.running { bridge.stop() }
@@ -159,6 +160,10 @@ struct Content: View {
         HStack(spacing: 10) {
             if !bridge.discoveryAvailable && bridge.route.input == .auto {
                 Text("Discovery port 52167 is busy. Close any other copy of Spante and reopen the app.").foregroundStyle(.orange)
+            } else if let port = bridge.missingPort {
+                let tracks = port == 5004 ? "1–8" : "9–16"
+                Text("Tracks \(tracks) are missing. Check UDP \(port). The other eight tracks are still receiving.")
+                    .foregroundStyle(.orange)
             } else if !bridge.message.isEmpty {
                 Text(bridge.message).foregroundStyle(.orange).lineLimit(2)
             } else if daw && bridge.eligible.isEmpty && !bridge.scanning {

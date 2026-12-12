@@ -8,6 +8,11 @@ The direct link uses paired RTP/L24 streams and needs no clock server.
 [External synchronization](#clock-and-session-descriptions) is optional.
 Physical SP-16 latency and AES67 interoperability still need validation.
 
+**[Download Spante for Mac](https://github.com/hdslave/Spante/releases/latest)** · **[Installation, DAW setup and troubleshooting](mac/README.md)**
+
+The packaged preview targets Apple silicon and macOS 14 or newer. The
+installer is unsigned and unnotarized. Read the setup guide before installing.
+
 ## Record in a Mac DAW
 
 1. Install the Spante package and restart the Mac so CoreAudio loads the
@@ -44,7 +49,10 @@ mac/build.sh
 
 The local package is written to `out/Spante-<architecture>.pkg`. Local
 builds use ad hoc signatures and an unsigned installer. They are for
-development and have no Apple notarization.
+development and have no Apple notarization. The build extracts the final
+package, checks its payload and signatures, and probes the embedded audio
+device in an isolated process. Run `mac/verify-package.sh` after a local
+build to repeat the checks without installing anything.
 
 ## Command-line receiver
 

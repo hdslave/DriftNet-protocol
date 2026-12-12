@@ -84,8 +84,12 @@ and the requested reserve stays queued. File capture commits complete
 pairs immediately. Capture reports a failure if packets were late,
 a gap needed silence or the stream reset. The partial file is retained.
 A missing half becomes silence on only those eight tracks when its reorder
-window expires. Out-of-date packets are discarded. Discontinuities have a
-bounded memory cost. In paired mode the receiver rejects an off-grid
+window expires. After three consecutive losses on the same port, the receiver
+keeps one packet for the staggered return. A recovered pair restores the
+normal window. The clock controller counts audio held for an absent partner
+toward the reserve to avoid pitch changes on the surviving channels.
+Out-of-date packets are discarded. Discontinuities have a bounded memory cost.
+In paired mode the receiver rejects an off-grid
 timestamp and remembers the previous source IDs for 100 ms across a source
 change so delayed packets cannot mix adjacent takes during that interval.
 All tracks go through the same rate converter and

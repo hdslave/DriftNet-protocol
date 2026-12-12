@@ -11,6 +11,13 @@ import AppKit
 
     @MainActor static func main() async throws {
         _ = NSApplication.shared
+        var flow = FlowActivity(start: 0)
+        flow.record(Meter(left: 1, right: 1), after: Meter(), at: 0)
+        flow.record(Meter(left: 1, right: 2), after: Meter(left: 1, right: 1), at: 1)
+        precondition(flow.missing(at: 1) == 5004)
+        precondition(!flow.expired(at: 7.5) && flow.expired(at: 8.1))
+        flow.record(Meter(left: 2, right: 3), after: Meter(left: 1, right: 2), at: 8.5)
+        precondition(flow.missing(at: 8.5) == nil)
         let mock = Device.table("2\t48000\tStereo\n16\t48000\tLoop\n")
         var config = Route(device: "Stereo", input: .manual)
         precondition(config.arguments(devices: mock) == nil)
@@ -83,6 +90,8 @@ import AppKit
         source.executableURL = home.appendingPathComponent("tx/spante-tx")
         source.arguments = ["-g", "127.0.0.1", "-p", "5004", "-s", "-d", "19"]
         if !CommandLine.arguments.contains("--ordinary-source") { source.arguments?.append("-R") }
+        let gap = CommandLine.arguments.contains("--flow-gap")
+        if gap { source.arguments?.append("-G") }
         try source.run()
         defer { if source.isRunning { source.terminate() } }
         var renderedView: NSView?
@@ -91,10 +100,15 @@ import AppKit
         // End the measurement while the source is still running. A stopped
         // transmitter intentionally drains the last partial device buffer.
         let start = ProcessInfo.processInfo.systemUptime
-        var step = 0
+        var step = 0, surviving = 0
         while ProcessInfo.processInfo.systemUptime - start < 15.1 {
             step += 1
             try await Task.sleep(nanoseconds: 100_000_000)
+            if gap && b.missingPort == 5006 && b.receiving &&
+                b.meter.peaks.prefix(8).allSatisfy({ $0 > 0.79 }) &&
+                b.meter.peaks.suffix(8).allSatisfy({ $0 == 0 }) {
+                surviving += 1
+            }
             maxPeaks = zip(maxPeaks, b.meter.peaks).map(max)
             if step == 50 && CommandLine.arguments.contains("--stall-ui") {
                 while sender.read() != nil {}
@@ -129,8 +143,14 @@ import AppKit
               "resets", report.resets, "extra ms", report.catchup, "peak ppm", report.ppm)
         print("All 16 peaks", maxPeaks)
         print("Rendered window", captured)
-        guard stillSending && b.running && b.receiving && min(report.left, report.right) >= 14900 && report.frames > 0 &&
+        guard stillSending && b.running && b.receiving && min(report.left, report.right) >= (gap ? 5900 : 14900) && report.frames > 0 &&
               maxPeaks.allSatisfy({ $0 > 0.79 && $0 < 0.81 }) else { print("Lost stream", b.running, b.message); b.stop(); exit(1) }
+        if gap {
+            precondition(surviving >= 60 && b.missingPort == nil)
+            precondition(report.missing == 9000 * 48 && report.resets == 0)
+            precondition(report.peaks.allSatisfy({ $0 > 0.79 }))
+            print("PASS — lower tracks continued during a nine-second upper flow outage, then all 16 recovered")
+        }
         var renewals = 0
         while let (text, _, _) = sender.read() {
             if text == "SPANTE1 PLAY " + keyText { renewals += 1 }
@@ -148,6 +168,10 @@ import AppKit
         guard b.running && !b.receiving && b.meter.quantum > 0 else { fatalError("Restart failed \(b.message)") }
         b.stop()
         print("PASS — selection, meter activity, stop and restart")
+        if gap && report.under == 0 && report.overflow == 0 && report.late == 0 && report.catchup == 0 {
+            print("PASS — no extra clock correction during the flow outage")
+            return
+        }
         if report.errors { print("FAIL — discontinuous playout"); exit(2) }
         print("PASS — continuous playout")
     }

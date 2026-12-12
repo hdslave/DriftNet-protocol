@@ -116,13 +116,37 @@ struct Lines {
     }
 }
 
+// Track each port independently. A missing half should silence only
+// those eight channels, even if the outage outlasts the control timeout.
+struct FlowActivity {
+    let start: TimeInterval
+    private var lower = -Double.infinity
+    private var upper = -Double.infinity
+    init(start: TimeInterval) { self.start = start }
+
+    mutating func record(_ next: Meter, after previous: Meter, at now: TimeInterval) {
+        if next.left > previous.left { lower = now }
+        if next.right > previous.right { upper = now }
+    }
+
+    func expired(at now: TimeInterval) -> Bool { now - max(start, lower, upper) > 7 }
+    func active(at now: TimeInterval) -> Bool { now - max(lower, upper) < 0.35 }
+
+    func missing(at now: TimeInterval) -> Int? {
+        guard now - start > 0.35, active(at: now) else { return nil }
+        if now - lower >= 0.35 { return 5004 }
+        if now - upper >= 0.35 { return 5006 }
+        return nil
+    }
+}
+
 @MainActor final class Bridge: ObservableObject {
     @Published var route = Route()
     @Published var samplers: [Sampler] = []
     private var discovery: Discovery?
     private var requested = false
     private var activity: NSObjectProtocol?
-    private var lastAudio: TimeInterval = 0
+    private var flow = FlowActivity(start: 0)
     @Published var devices: [Device] = []
     @Published var interfaces: [Endpoint] = []
     @Published var meter = Meter()
@@ -133,7 +157,7 @@ struct Lines {
     var eligible: [Device] { devices.filter { route.mode == .silent || $0.channels >= 16 } }
     var canStart: Bool { !scanning && route.arguments(devices: devices) != nil }
     private var process: Process?
-    private var lastPair = -Double.infinity
+    @Published private(set) var missingPort: Int?
     private let helper: URL
     private var sequence = 0
     private let defaults: UserDefaults
@@ -236,8 +260,8 @@ struct Lines {
         process = p
         running = true
         requested = false
-        lastPair = -Double.infinity
-        lastAudio = ProcessInfo.processInfo.systemUptime
+        flow = FlowActivity(start: ProcessInfo.processInfo.systemUptime)
+        missingPort = nil
         activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
                                                          reason: "Receiving SP-16 audio")
         meter = Meter()
@@ -269,24 +293,6 @@ struct Lines {
         var newest: Meter?
         for line in lines {
             if let next = Meter.parse(line) {
-                let now = ProcessInfo.processInfo.systemUptime
-                if min(next.left, next.right) > min(meter.left, meter.right) {
-                    lastPair = now
-                    lastAudio = now
-                }
-                if route.input == .auto, let unit = route.unit {
-                    if !requested && next.quantum > 0 {
-                        // The sockets and the device callback are ready.
-                        requested = true
-                        discovery?.begin(unit)
-                    }
-                    if now - lastAudio > 7 {
-                        stop()
-                        route.unit = nil
-                        message = "No audio from the SP-16. Check Ethernet and local network access, then select it again."
-                        return
-                    }
-                }
                 newest = next
             } else if line.hasPrefix("Spante scheduler fallback") {
                 message = "Real-time scheduling unavailable. Using interactive priority."
@@ -295,7 +301,24 @@ struct Lines {
             }
         }
         if let next = newest {
-            let active = ProcessInfo.processInfo.systemUptime - lastPair < 0.35 && next.frames > 0
+            let now = ProcessInfo.processInfo.systemUptime
+            flow.record(next, after: meter, at: now)
+            if route.input == .auto, let unit = route.unit {
+                if !requested && next.quantum > 0 {
+                    // Start the connection timeout only once the device is ready.
+                    requested = true
+                    flow = FlowActivity(start: now)
+                    discovery?.begin(unit)
+                } else if requested && flow.expired(at: now) {
+                    stop()
+                    route.unit = nil
+                    message = "No audio from the SP-16. Check Ethernet and local network access, then select it again."
+                    return
+                }
+            }
+            let missing = flow.missing(at: now)
+            if missing != missingPort { missingPort = missing }
+            let active = flow.active(at: now) && next.frames > 0
             if receiving != active { receiving = active }
             meter = next
         }
@@ -309,6 +332,7 @@ struct Lines {
         process = nil
         running = false
         receiving = false
+        missingPort = nil
         meter.peaks = Array(repeating: 0, count: 16)
     }
 }
