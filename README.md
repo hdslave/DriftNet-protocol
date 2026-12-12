@@ -2,14 +2,8 @@
 
 License-free 16-track network audio from the Pioneer DJ TORAIZ SP-16 to a
 desktop PC/Mac: one multicast flow, static config, no PTP, no discovery, no
-Audinate IP anywhere in the chain. Built for low-latency live monitoring,
+third-party IP anywhere in the chain. Built for low-latency live monitoring,
 capture, and per-track metering on Mac and Windows.
-
-Sister project to [sp16dante](https://github.com/hdslave/sp16dante) (private):
-that one speaks native Dante for pro gear and Dante Controller; this one speaks
-a minimal RTP-based protocol ([spec](docs/protocol-v0.md)) to a purpose-built
-desktop receiver. The SP-16 can serve both at once — they share nothing but the
-audio.
 
 ## Status
 
