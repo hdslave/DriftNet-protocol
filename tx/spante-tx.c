@@ -1,4 +1,4 @@
-// spante-tx: 16ch test-tone sender for the Spante v0 protocol.
+// spante-tx: 16ch test tones for v0 or the paired DriftOS flows.
 // Sends RTP+L24 multicast, paced in real time, and writes the transmitted
 // int32LE frames to a reference file for the bit-exact proof gate.
 // MIT OR Apache-2.0. See LICENSE-MIT, LICENSE-APACHE.
@@ -13,6 +13,9 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -35,20 +38,27 @@ static void sleep_until(uint64_t deadline) {
   uint64_t d = deadline - n;
   ts.tv_sec = (time_t)(d / 1000000000u);
   ts.tv_nsec = (long)(d % 1000000000u);
-  nanosleep(&ts, NULL);
+  while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {
+  }
 }
 
 int main(int argc, char **argv) {
   const char *group = "239.16.0.16";
   const char *refpath = NULL;
-  int port = 16160, secs = 20, fpp = 24, ttl = 1, opt;
-  while ((opt = getopt(argc, argv, "g:p:d:f:t:r:")) != -1) {
+  int port = 0, secs = 20, fpp = 24, ttl = 1, opt;
+  int port_set = 0;
+  int split = 0;
+  while ((opt = getopt(argc, argv, "sg:p:d:f:t:r:")) != -1) {
     switch (opt) {
+    case 's':
+      split = 1;
+      break;
     case 'g':
       group = optarg;
       break;
     case 'p':
       port = atoi(optarg);
+      port_set = 1;
       break;
     case 'd':
       secs = atoi(optarg);
@@ -63,11 +73,20 @@ int main(int argc, char **argv) {
       refpath = optarg;
       break;
     default:
-      fprintf(stderr, "usage: spante-tx [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
+      fprintf(stderr, "usage: spante-tx [-s] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
       return 1;
     }
   }
 
+  if (split)
+    fpp = 48;
+  if (!port_set)
+    port = split ? 5004 : 16160;
+  if (port < 1 || port > 65535 - 2 * split || secs < 1 || secs > 36000 ||
+      fpp < 1 || fpp > 256 || ttl < 0 || ttl > 255) {
+    fprintf(stderr, "invalid port, duration, packet size or ttl\n");
+    return 1;
+  }
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) {
     perror("socket");
@@ -97,6 +116,7 @@ int main(int argc, char **argv) {
   }
 
   uint8_t pkt[12 + 256 * CH * 3];
+  uint8_t upper[12 + 48 * CH / 2 * 3];
   if ((size_t)fpp * CH * 3 + 12 > sizeof(pkt)) {
     fprintf(stderr, "frames/pkt too large\n");
     return 1;
@@ -109,6 +129,9 @@ int main(int argc, char **argv) {
     step[c] = 2.0 * M_PI * (200 + c * 50) / RATE;
 
   uint64_t interval = (uint64_t)fpp * 1000000000u / RATE;
+#ifdef __APPLE__
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
   uint64_t t0 = now_ns();
   long total_frames = (long)secs * RATE;
   long sent_frames = 0, late = 0, npkt = 0;
@@ -132,25 +155,43 @@ int main(int argc, char **argv) {
     pkt[11] = (uint8_t)ssrc;
     /* payload + ref */
     int32_t frame[CH];
-    size_t o = 12;
+    size_t o = 12, hi = 12;
+    if (split) {
+      memcpy(upper, pkt, 12);
+      upper[8] ^= 0x80;
+    }
     for (int i = 0; i < n; i++) {
       for (int c = 0; c < CH; c++) {
         phase[c] += step[c];
         int32_t s = (int32_t)(sin(phase[c]) * 0.8 * 2147483647.0) & ~0xFF;
         frame[c] = s;
-        pkt[o++] = (uint8_t)((uint32_t)s >> 24);
-        pkt[o++] = (uint8_t)((uint32_t)s >> 16);
-        pkt[o++] = (uint8_t)((uint32_t)s >> 8);
+        int second = split && c >= CH / 2;
+        size_t *at = second ? &hi : &o;
+        uint8_t *data = second ? upper : pkt;
+        data[(*at)++] = (uint8_t)((uint32_t)s >> 24);
+        data[(*at)++] = (uint8_t)((uint32_t)s >> 16);
+        data[(*at)++] = (uint8_t)((uint32_t)s >> 8);
       }
       if (ref && fwrite(frame, sizeof(frame), 1, ref) != 1) {
         perror("fwrite ref");
         return 1;
       }
     }
-    sleep_until(t0 + (uint64_t)npkt * interval);
-    if (now_ns() > t0 + (uint64_t)npkt * interval + interval)
+    const uint64_t deadline = t0 + (uint64_t)npkt * interval;
+    sleep_until(deadline);
+    if (now_ns() > deadline + interval)
       late++;
+    dst.sin_port = htons((uint16_t)port);
     ssize_t w = sendto(fd, pkt, o, 0, (struct sockaddr *)&dst, sizeof(dst));
+    if (w >= 0 && split) {
+      /* Match the two DriftOS send slots without accumulating sleep error. */
+      const uint64_t trailing = deadline + interval / 2;
+      sleep_until(trailing);
+      if (now_ns() > trailing + interval)
+        late++;
+      dst.sin_port = htons((uint16_t)(port + 2));
+      w = sendto(fd, upper, hi, 0, (struct sockaddr *)&dst, sizeof(dst));
+    }
     if (w < 0) {
       perror("sendto");
       return 1;
@@ -159,8 +200,10 @@ int main(int argc, char **argv) {
     npkt++;
     sent_frames += n;
   }
-  if (ref)
-    fclose(ref);
-  fprintf(stderr, "tx: %ld packets, %ld frames, %ld late\n", npkt, sent_frames, late);
+  if (ref && fclose(ref) != 0) {
+    perror("close ref");
+    return 1;
+  }
+  fprintf(stderr, "tx: %ld packets, %ld frames, %ld late\n", npkt * (1 + split), sent_frames, late);
   return 0;
 }

@@ -1,89 +1,118 @@
-// spante-rx: Spante v0 receiver, file sink (milestone 1 proof tool).
-// Joins the multicast group, orders by sequence/timestamp, writes int32LE.
-// Live (cpal) sink comes with milestone 2.
 // MIT OR Apache-2.0. See LICENSE-MIT, LICENSE-APACHE.
-use clap::Parser;
+mod live;
+mod net;
+
+use clap::{ArgGroup, Parser};
 use std::fs::File;
-use std::io::Write;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::io::{self, BufWriter, Write};
+use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-const CH: usize = 16;
-
 #[derive(Parser, Debug)]
-#[command(author, version, about = "Spante v0 receiver (file sink)")]
+#[command(version,about="Receive Spante RTP/L24 audio",group(ArgGroup::new("sink").required(true).args(["output","live","null","list_devices"])))]
 struct Args {
+    /// Multicast group or local bind address (0.0.0.0 for unicast).
     #[arg(long, default_value = "239.16.0.16")]
-    group: String,
-    #[arg(long, default_value_t = 16160)]
-    port: u16,
+    group: Ipv4Addr,
+    /// Local interface IPv4 address for multicast membership.
+    #[arg(long, default_value = "0.0.0.0")]
+    interface: Ipv4Addr,
+    /// First UDP port (v0 16160, split 5004).
+    #[arg(long, value_parser=clap::value_parser!(u16).range(1..=65533))]
+    port: Option<u16>,
+    /// DriftOS paired 8-channel streams, 1 ms, second port = first + 2.
+    #[arg(long)]
+    split: bool,
+    /// Capture all tracks as interleaved signed S32LE.
     #[arg(long, short)]
-    output: String,
-    #[arg(long, default_value_t = 25)]
-    seconds: u64,
+    output: Option<String>,
+    /// Duration of capture or null test. Live runs until Ctrl-C unless specified.
+    #[arg(long, value_parser=clap::value_parser!(u64).range(1..=86400))]
+    seconds: Option<u64>,
+    /// Output via CoreAudio.
+    #[arg(long)]
+    live: bool,
+    /// Exercise the playout pipeline silently with a simulated device.
+    #[arg(long)]
+    null: bool,
+    /// Exercise CoreAudio with the incoming samples, silencing the final output.
+    #[arg(long, requires = "live")]
+    silent: bool,
+    /// Request a specific device buffer (can change the shared device setting).
+    #[arg(long,requires="live",value_parser=clap::value_parser!(u32).range(32..=1024))]
+    device_frames: Option<u32>,
+    /// Device name substring.
+    #[arg(long, requires = "live")]
+    device: Option<String>,
+    #[arg(long)]
+    list_devices: bool,
+    /// Receive buffer budget in ms, including the reorder window.
+    #[arg(long,default_value_t=5,value_parser=clap::value_parser!(u32).range(2..=100))]
+    latency_ms: u32,
+    /// Monitor one mono track on both stereo outputs (1-16).
+    #[arg(long,requires="live",value_parser=clap::value_parser!(u8).range(1..=16))]
+    track: Option<u8>,
+    /// Fail unless all tracks can be routed separately.
+    #[arg(long, requires = "live", conflicts_with = "track")]
+    multichannel: bool,
 }
 
-fn main() {
-    let args = Args::parse();
-    let group: Ipv4Addr = args.group.parse().expect("bad group");
-    let socket = UdpSocket::bind(("0.0.0.0", args.port)).expect("bind");
-    socket
-        .join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED)
-        .expect("join");
-    socket
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("timeout");
-
-    let mut out = File::create(&args.output).expect("create output");
-    let deadline = Instant::now() + Duration::from_secs(args.seconds);
-    let mut buf = [0u8; 9000];
-    let mut ssrc: Option<u32> = None;
-    let mut expect_seq: Option<u16> = None;
-    let (mut packets, mut lost, mut skipped, mut resyncs) = (0u64, 0u64, 0u64, 0u64);
-
+fn run_file(args: &Args, path: &str) -> io::Result<()> {
+    let mut rx = net::listen(args)?;
+    let mut out = BufWriter::with_capacity(128 * 1024, File::create(path)?);
+    let mut timeline = net::Timeline::new(args.split);
+    let mut write = |frame: net::Frame| -> io::Result<()> {
+        for x in frame {
+            out.write_all(&((x * 2147483648.0) as i32).to_le_bytes())?;
+        }
+        Ok(())
+    };
+    net::ready()?;
+    let deadline = Instant::now() + Duration::from_secs(args.seconds.unwrap_or(25));
     while Instant::now() < deadline {
-        let n = match socket.recv(&mut buf) {
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-            Err(e) => {
-                eprintln!("recv: {e:?}");
-                break;
-            }
-        };
-        if n < 12 || buf[0] != 0x80 || buf[1] & 0x7f != 96 || buf[0] & 0x0f != 0 {
-            skipped += 1;
-            continue;
-        }
-        let seq = u16::from_be_bytes([buf[2], buf[3]]);
-        let pkt_ssrc = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
-        match ssrc {
-            Some(s) if s == pkt_ssrc => {}
-            _ => {
-                if ssrc.is_some() {
-                    resyncs += 1;
-                }
-                ssrc = Some(pkt_ssrc);
-                expect_seq = None;
+        rx.receive(&mut timeline)?;
+        // Commit complete pairs immediately. An SSRC change should never
+        // throw away a whole reorder window of already assembled stems.
+        while timeline.depth() > net::MS * args.latency_ms as usize
+            || args.split && timeline.complete(net::MS)
+        {
+            for _ in 0..if args.split { net::MS } else { 1 } {
+                write(timeline.pop())?;
             }
         }
-        if let Some(e) = expect_seq {
-            if seq != e {
-                lost += 1;
-            }
-        }
-        expect_seq = Some(seq.wrapping_add(1));
-        let payload = &buf[12..n];
-        if payload.len() % (CH * 3) != 0 {
-            skipped += 1;
-            continue;
-        }
-        let mut s32 = Vec::with_capacity(payload.len() / 3 * 4);
-        for s in payload.chunks_exact(3) {
-            let v = i32::from_be_bytes([s[0], s[1], s[2], 0]);
-            s32.extend_from_slice(&v.to_le_bytes());
-        }
-        out.write_all(&s32).expect("write");
-        packets += 1;
     }
-    eprintln!("rx: {packets} packets, {lost} seq gaps, {skipped} skipped, {resyncs} resyncs");
+    // A timed stop can land between the two sends for one timestamp.
+    if let Some(flow) = timeline.missing_half() {
+        rx.recover(&mut timeline, flow, 1_000)?;
+    }
+    while timeline.depth() > 0 {
+        write(timeline.pop())?;
+    }
+    out.flush()?;
+    timeline.report();
+    if timeline.packets[0] == 0 || args.split && timeline.packets[1] == 0 {
+        return Err(io::Error::other("no audio on a required port"));
+    }
+    if timeline.restarts != 0 || timeline.late != 0 || timeline.missing != 0 {
+        return Err(io::Error::other("capture retained with discontinuities"));
+    }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let args = Args::parse();
+    if let Some(path) = args.output.as_deref() {
+        return run_file(&args, path);
+    }
+    if args.null {
+        return live::run_null(&args);
+    }
+    #[cfg(feature = "live")]
+    {
+        live::run_live(&args)
+    }
+    #[cfg(not(feature = "live"))]
+    Err(io::Error::other(
+        "rebuild with --features live for soundcard output",
+    ))
 }

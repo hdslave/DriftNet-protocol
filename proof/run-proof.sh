@@ -1,50 +1,34 @@
 #!/bin/sh
-# Spante milestone 1 proof: C sender -> Rust file receiver, bit-exact gate.
-set -u
-export DOCKER_HOST=unix://$HOME/.colima/default/docker.sock
+# A fresh bridge and a fresh output directory for each run. Preserve the logs.
+set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
-NET=spante-net
-VOL=spante-shared
-SECS=15
-
-echo "== cleanup previous =="
-docker rm -f spante-tx spante-rx 2>/dev/null || true
-docker network create $NET 2>/dev/null || true
-docker volume rm $VOL 2>/dev/null || true
-docker volume create $VOL >/dev/null
-
-echo "== build images =="
-docker build -f "$ROOT/tx/Dockerfile" -t spante/tx "$ROOT" || exit 1
-docker build -f "$ROOT/rx/Dockerfile" -t spante/rx \
-  --build-arg BUILD_FLAGS= --build-arg BUILD_TYPE=debug "$ROOT" || exit 1
-
-echo "== start rx (join first) =="
-docker run -d --name spante-rx --network $NET -v $VOL:/shared \
-  spante/rx sh -c 'spante-rx -o /shared/cap.raw --seconds '"$((SECS+10))"'; echo done > /shared/done-rx; sleep 300'
-sleep 3
-
-echo "== start tx =="
-docker run -d --name spante-tx --network $NET -v $VOL:/shared \
-  spante/tx sh -c 'spante-tx -d '"$SECS"' -r /shared/ref.raw; sleep 300'
-
-echo "== wait for capture =="
-CAPTURED=no
-for i in $(seq 1 60); do
-  if docker exec spante-rx test -e /shared/done-rx 2>/dev/null; then CAPTURED=yes; echo captured; break; fi
-  sleep 2
-done
-
-echo "== collect =="
 mkdir -p "$HERE/out"
-docker logs spante-tx > "$HERE/out/tx.log" 2>&1 || true
-docker logs spante-rx > "$HERE/out/rx.log" 2>&1 || true
-docker cp spante-rx:/shared/cap.raw "$HERE/out/" 2>/dev/null || echo "NO cap.raw (captured=$CAPTURED)"
-docker cp spante-tx:/shared/ref.raw "$HERE/out/" 2>/dev/null || echo "NO ref.raw"
-ls -la "$HERE/out"
-
-echo "== verify =="
-docker cp "$HERE/verify.py" spante-tx:/shared/verify.py
-docker run --rm -v $VOL:/shared python:3.13-alpine python3 /shared/verify.py /shared/ref.raw /shared/cap.raw || echo "VERIFY FAILED"
-
-echo "== done; containers left running for inspection (spante-tx spante-rx) =="
+OUT=$(mktemp -d "$HERE/out/run.XXXXXX")
+NAME=spante-$(basename "$OUT")
+SECS=${SECS:-15}
+echo "Proof output $OUT"
+docker build -f "$ROOT/tx/Dockerfile" -t spante/tx:proof "$ROOT"
+docker build -f "$ROOT/rx/Dockerfile" -t spante/rx:proof "$ROOT"
+docker network create "$NAME" >/dev/null
+cleanup() {
+    docker stop -t 1 "$NAME-rx" >/dev/null 2>&1 || :
+    docker network rm "$NAME" >/dev/null 2>&1 || :
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+docker run --rm --name "$NAME-rx" --network "$NAME" -v "$OUT:/shared" \
+    -e SPANTE_READY_FILE=/shared/ready spante/rx:proof \
+    spante-rx -o /shared/cap.raw --seconds "$((SECS + 4))" >"$OUT/rx.log" 2>&1 &
+pid=$!
+n=0
+until [ -f "$OUT/ready" ]; do
+    n=$((n + 1))
+    if [ "$n" -gt 100 ]; then cat "$OUT/rx.log"; exit 1; fi
+    sleep 0.1
+done
+docker run --rm --network "$NAME" -v "$OUT:/shared" spante/tx:proof \
+    spante-tx -d "$SECS" -r /shared/ref.raw >"$OUT/tx.log" 2>&1 || { cat "$OUT/tx.log"; exit 1; }
+wait "$pid" || { cat "$OUT/rx.log"; exit 1; }
+cat "$OUT/tx.log" "$OUT/rx.log"
+python3 "$HERE/verify.py" "$OUT/ref.raw" "$OUT/cap.raw"

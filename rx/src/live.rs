@@ -1,0 +1,781 @@
+// MIT OR Apache-2.0. See LICENSE-MIT, LICENSE-APACHE.
+// The network worker owns the timeline and the resampler. The device callback
+// only reads a bounded SPSC ring and publishes counters. No locks or allocation.
+use crate::net::{self, Frame, CH, MS, RATE};
+use crate::Args;
+#[cfg(feature = "live")]
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rtrb::{Consumer, Producer, RingBuffer};
+use rubato::{
+    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+};
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Stats {
+    frames: AtomicUsize,
+    under: AtomicUsize,
+    quantum: AtomicUsize,
+    generation: AtomicUsize,
+    drained_generation: AtomicUsize,
+    next_callback_us: AtomicU64,
+    stream_error: AtomicBool,
+}
+
+struct Output {
+    start: Instant,
+    rate: u32,
+    ring: Consumer<(usize, Frame)>,
+    stats: Arc<Stats>,
+    generation: usize,
+    prime: usize,
+    playing: bool,
+    track: Option<usize>,
+}
+
+impl Output {
+    fn drain(&mut self, dst: &mut [f32], channels: usize) {
+        self.drain_at(dst, channels, self.start.elapsed().as_micros() as u64);
+    }
+
+    fn drain_at(&mut self, dst: &mut [f32], channels: usize, now_us: u64) {
+        dst.fill(0.0);
+        let frames = dst.len() / channels;
+        self.stats.next_callback_us.store(
+            now_us + frames as u64 * 1_000_000 / u64::from(self.rate),
+            Ordering::Relaxed,
+        );
+        self.stats.quantum.store(frames, Ordering::Relaxed);
+        // Snapshot availability before the generation. The producer publishes
+        // each complete conversion in a single commit, after its generation.
+        // A concurrent reset must not consume a sample from a later stream.
+        let mut available = self.ring.slots();
+        let generation = self.stats.generation.load(Ordering::Acquire);
+        if self.generation != generation {
+            self.generation = generation;
+            self.playing = false;
+            if let Ok(chunk) = self.ring.read_chunk(available) {
+                let (a, b) = chunk.as_slices();
+                let stale = a
+                    .iter()
+                    .chain(b)
+                    .take_while(|(g, _)| *g != generation)
+                    .count();
+                chunk.commit(stale);
+                available -= stale;
+            }
+            self.stats
+                .drained_generation
+                .store(generation, Ordering::Release);
+        }
+        // Prime at a sample boundary, even on a large device period.
+        // Right-align the first available audio and keep the requested
+        // reserve. Never discard a leading transient to shorten startup.
+        let requested = if self.playing {
+            frames
+        } else {
+            let ready = available.saturating_sub(self.prime).min(frames);
+            if ready == 0 {
+                return;
+            }
+            self.playing = true;
+            ready
+        };
+        let got = available.min(requested);
+        let dst = &mut dst[(frames - requested) * channels..];
+        // The callback is the sole consumer. There can only be more readable
+        // samples than in the snapshot, never fewer.
+        let Ok(chunk) = self.ring.read_chunk(got) else {
+            self.stats.stream_error.store(true, Ordering::Relaxed);
+            return;
+        };
+        let (a, b) = chunk.as_slices();
+        for (out, (_, samples)) in dst.chunks_exact_mut(channels).zip(a.iter().chain(b)) {
+            if let Some(c) = self.track {
+                out[..2].fill(samples[c]);
+            } else if channels >= CH {
+                out[..CH].copy_from_slice(samples);
+            } else {
+                out[..2].fill(samples.iter().sum::<f32>() / CH as f32);
+            }
+        }
+        chunk.commit_all();
+        if got < requested {
+            self.stats.under.fetch_add(1, Ordering::Relaxed);
+            self.playing = false;
+        }
+        self.stats.frames.fetch_add(got, Ordering::Relaxed);
+    }
+}
+
+struct Worker {
+    start: Instant,
+    ring: Producer<(usize, Frame)>,
+    stats: Arc<Stats>,
+    timeline: net::Timeline,
+    asrc: SincFixedIn<f32>,
+    input: Vec<Vec<f32>>,
+    output: Vec<Vec<f32>>,
+    prime: usize,
+    device_ms: usize,
+    budget: usize,
+    base: f64,
+    correction: f64,
+    filtered: f64,
+    overflow: u64,
+    catchup_ms: u64,
+    peak_correction: f64,
+    generation: usize,
+    peaks: Frame,
+}
+
+impl Worker {
+    fn new(args: &Args, rate: u32) -> io::Result<(Self, Output)> {
+        let base = rate as f64 / RATE as f64;
+        let params = SincInterpolationParameters {
+            sinc_len: 64,
+            f_cutoff: 0.94,
+            oversampling_factor: 128,
+            interpolation: SincInterpolationType::Linear,
+            window: WindowFunction::BlackmanHarris2,
+        };
+        let asrc = SincFixedIn::new(base, 1.01, params, MS, CH).map_err(io::Error::other)?;
+        let input = asrc.input_buffer_allocate(true);
+        let output = asrc.output_buffer_allocate(true);
+        // The ring and callback count device frames. The reorder window
+        // always counts 48 kHz network frames, even on a 44.1 kHz device.
+        let device_ms = (rate / 1000) as usize;
+        let prime = (args.latency_ms * rate).div_ceil(1000) as usize;
+        // Reserve room for the largest selectable device period as
+        // well as the audio held back across callbacks, even at low rates.
+        let capacity = (prime * 3).max(rate as usize / 20).max(prime + 2 * 1024);
+        let (tx, rx) = RingBuffer::new(capacity);
+        let stats = Arc::new(Stats::default());
+        let start = Instant::now();
+        let out = Output {
+            start,
+            rate,
+            ring: rx,
+            stats: stats.clone(),
+            generation: 0,
+            prime,
+            playing: false,
+            track: args.track.map(|n| n as usize - 1),
+        };
+        Ok((
+            Self {
+                start,
+                ring: tx,
+                stats,
+                timeline: net::Timeline::new(args.split),
+                asrc,
+                input,
+                output,
+                prime,
+                device_ms,
+                budget: args.latency_ms as usize * MS,
+                base,
+                correction: 0.0,
+                filtered: 0.0,
+                overflow: 0,
+                catchup_ms: 0,
+                peak_correction: 0.0,
+                generation: 0,
+                peaks: [0.0; CH],
+            },
+            out,
+        ))
+    }
+
+    fn reset(&mut self) {
+        self.generation += 1;
+        self.stats
+            .generation
+            .store(self.generation, Ordering::Release);
+        self.asrc.reset();
+        self.filtered = 0.0;
+        self.correction = 0.0;
+    }
+
+    #[cfg(test)]
+    fn pump(&mut self) -> io::Result<()> {
+        self.pump_with(0, |_, _, _| Ok(()))
+    }
+
+    fn pump_with(
+        &mut self,
+        now_us: u64,
+        mut retry: impl FnMut(&mut net::Timeline, usize, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut retried = false;
+        while self.timeline.depth() >= MS {
+            if !self.timeline.complete(MS) {
+                if self.timeline.depth() < self.budget {
+                    break;
+                }
+                // N packets span N-1 ms. Allow a late half a fraction of the
+                // final millisecond only if there is still time before output.
+                // Never delay a healthy pair, a full gap or both ports.
+                if !retried && self.timeline.depth() == self.budget {
+                    if let Some(flow) = self.timeline.missing_half() {
+                        let next = self.stats.next_callback_us.load(Ordering::Relaxed);
+                        // A callback already covered by the ring does not
+                        // need this packet yet. Count at most one extra
+                        // cycle and leave 250 us to convert before playout.
+                        let quantum = self.stats.quantum.load(Ordering::Relaxed);
+                        let fill = self.ring.buffer().capacity() - self.ring.slots();
+                        let covered = if fill >= quantum {
+                            (quantum as f64 * 1e6 / (self.base * f64::from(RATE))) as u64
+                        } else {
+                            0
+                        };
+                        // The leading flow can open the last tick 500 us
+                        // before the trailing flow normally arrives.
+                        let early = flow == 1 && self.timeline.early_tail();
+                        let limit = if early { 750 } else { 250 };
+                        let spare = (next + covered).saturating_sub(now_us + 250).min(limit);
+                        if spare > 0 {
+                            retried = true;
+                            let old = self.timeline.restarts;
+                            retry(&mut self.timeline, flow, spare)?;
+                            if self.timeline.restarts != old {
+                                self.reset();
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if self.timeline.align_live_start() {
+                    continue;
+                }
+            }
+            for i in 0..MS {
+                for (c, x) in self.timeline.pop().into_iter().enumerate() {
+                    self.input[c][i] = x;
+                    self.peaks[c] = self.peaks[c].max(x.abs());
+                }
+            }
+            // Track the queue actually consumed by the soundcard. The pre-push
+            // fill oscillates by one device callback about its mean.
+            let pending = self.stats.drained_generation.load(Ordering::Acquire) != self.generation;
+            let fill = self.ring.buffer().capacity() - self.ring.slots();
+            let quantum = self.stats.quantum.load(Ordering::Relaxed);
+            // Fill is sampled before the push, not at the callback. Between
+            // pushes the device sees half a packet more on average. Center
+            // the queue left after a callback on the requested latency.
+            let target = self.prime + quantum.saturating_sub(self.device_ms / 2);
+            if !pending && self.stats.frames.load(Ordering::Relaxed) > 0 {
+                let error = (fill as f64 - target as f64 + quantum as f64 * 0.5) / self.base;
+                self.filtered += (error - self.filtered) * 0.01;
+                // Normal drift stays within 1000 ppm. The 100 ms
+                // filter smooths the callback sawtooth. A sustained
+                // error beyond 1.5 ms needs a faster response in either
+                // direction. Use the same ratio for all tracks and keep
+                // it inside the converter's [1/1.01, 1.01] range.
+                let normal = (-self.filtered * 0.000015).clamp(-0.001, 0.001);
+                let excess = (self.filtered.abs() - 1.5 * MS as f64).max(0.0);
+                let desired =
+                    (normal - excess.copysign(self.filtered) * 0.00015).clamp(-0.0098, 0.01);
+                self.correction += (desired - self.correction).clamp(-0.00008, 0.00008);
+                self.peak_correction = self.peak_correction.max(self.correction.abs());
+                if self.correction.abs() > 0.001 {
+                    self.catchup_ms += 1;
+                }
+            }
+            self.asrc
+                .set_resample_ratio_relative(1.0 + self.correction, true)
+                .map_err(io::Error::other)?;
+            let (_, n) = self
+                .asrc
+                .process_into_buffer(&self.input, &mut self.output, None)
+                .map_err(io::Error::other)?;
+            if self.ring.slots() < n
+                // Before the first callback the period is unknown. Only
+                // the hard capacity limit is meaningful during that window.
+                || (!pending && quantum != 0 && fill > target * 2 + quantum.max(self.device_ms * 2))
+            {
+                self.overflow += 1;
+                self.reset();
+                break;
+            }
+            let output = &self.output;
+            let generation = self.generation;
+            self.ring
+                .write_chunk_uninit(n)
+                .map_err(|_| io::Error::other("output ring reservation failed"))?
+                .fill_from_iter(
+                    (0..n).map(|i| (generation, std::array::from_fn(|c| output[c][i]))),
+                );
+        }
+        Ok(())
+    }
+
+    fn report(&mut self) {
+        self.timeline.report();
+        eprintln!("playout: out={} under={} overflow={} fifo={}f reorder={}f quantum={}f ratio={:.7} catchup_ms={} peak_ppm={:.0} peaks={:.3?}",
+            self.stats.frames.load(Ordering::Relaxed),self.stats.under.load(Ordering::Relaxed),
+            self.overflow, self.ring.buffer().capacity()-self.ring.slots(), self.timeline.depth(),
+            self.stats.quantum.load(Ordering::Relaxed), self.base*(1.0+self.correction),self.catchup_ms,self.peak_correction * 1e6,self.peaks);
+        self.peaks.fill(0.0);
+    }
+
+    fn receive(&mut self, args: &Args) -> io::Result<()> {
+        let mut rx = net::listen(args)?;
+        net::ready()?;
+        let start = Instant::now();
+        let duration = args
+            .seconds
+            .or(args.null.then_some(25))
+            .map(Duration::from_secs);
+        let mut report = start;
+        loop {
+            if duration.is_some_and(|d| start.elapsed() >= d) {
+                break;
+            }
+            if self.stats.stream_error.load(Ordering::Relaxed) {
+                return Err(io::Error::other("audio stream failed"));
+            }
+            let old = self.timeline.restarts;
+            rx.receive(&mut self.timeline)?;
+            if self.timeline.restarts != old {
+                self.reset();
+            }
+            self.pump_with(self.start.elapsed().as_micros() as u64, |q, f, us| {
+                rx.recover(q, f, us)
+            })?;
+            if args.live && report.elapsed() >= Duration::from_secs(1) {
+                self.report();
+                report = Instant::now();
+            }
+        }
+        self.report();
+        if self.stats.frames.load(Ordering::Relaxed) == 0
+            || self.stats.under.load(Ordering::Relaxed) > 0
+            || self.overflow > 0
+            || self.timeline.missing > 0
+            || self.timeline.late > 0
+            || self.timeline.restarts > 0
+        {
+            return Err(io::Error::other("no playout or discontinuous audio"));
+        }
+        Ok(())
+    }
+}
+
+pub fn run_null(args: &Args) -> io::Result<()> {
+    let (mut worker, mut out) = Worker::new(args, RATE)?;
+    // Match a small device callback. Absolute deadlines avoid timer drift.
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            net::interactive();
+            let mut buf = [0.0; MS * CH];
+            let mut deadline = Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                deadline += Duration::from_millis(1);
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                out.drain(&mut buf, CH);
+            }
+        });
+        let result = worker.receive(args);
+        stop.store(true, Ordering::Relaxed);
+        result
+    })
+}
+
+#[cfg(feature = "live")]
+pub fn run_live(args: &Args) -> io::Result<()> {
+    let host = cpal::default_host();
+    if args.list_devices {
+        for dev in host.output_devices().map_err(io::Error::other)? {
+            if let Ok(cfg) = dev.default_output_config() {
+                println!(
+                    "{} ({}ch, {} Hz, {:?})",
+                    dev.name().unwrap_or_default(),
+                    cfg.channels(),
+                    cfg.sample_rate().0,
+                    cfg.sample_format()
+                );
+            }
+        }
+        return Ok(());
+    }
+    let device = match args.device.as_deref() {
+        Some(name) => host
+            .output_devices()
+            .map_err(io::Error::other)?
+            .find(|d| d.name().is_ok_and(|n| n.contains(name))),
+        None => host.default_output_device(),
+    }
+    .ok_or_else(|| io::Error::other("no matching output, see --list-devices"))?;
+    let cfg = device.default_output_config().map_err(io::Error::other)?;
+    let channels = cfg.channels() as usize;
+    if cfg.sample_format() != cpal::SampleFormat::F32
+        || channels < 2
+        || args.multichannel && channels < CH
+    {
+        return Err(io::Error::other(
+            "need an F32 device with stereo or the requested 16 outputs",
+        ));
+    }
+    let rate = cfg.sample_rate().0;
+    let (mut worker, mut out) = Worker::new(args, rate)?;
+    let stats = worker.stats.clone();
+    eprintln!(
+        "{}: {} Hz, {} outputs, {} ms target, {}",
+        device.name().unwrap_or_default(),
+        rate,
+        channels,
+        args.latency_ms,
+        if args.track.is_some() {
+            "solo"
+        } else if channels >= CH {
+            "separate tracks"
+        } else {
+            "mono sum to stereo"
+        }
+    );
+    let mut config = cfg.config();
+    if let Some(frames) = args.device_frames {
+        config.buffer_size = cpal::BufferSize::Fixed(frames);
+    }
+    let silent = args.silent;
+    let stream = device
+        .build_output_stream(
+            &config,
+            move |data: &mut [f32], _| {
+                out.drain(data, channels);
+                if silent {
+                    data.fill(0.0);
+                }
+            },
+            move |_| stats.stream_error.store(true, Ordering::Relaxed),
+            None,
+        )
+        .map_err(io::Error::other)?;
+    stream.play().map_err(io::Error::other)?;
+    worker.receive(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn pair(rate: u32, ms: &str) -> (Worker, Output) {
+        let args = Args::parse_from(["spante-rx", "--split", "--null", "--latency-ms", ms]);
+        Worker::new(&args, rate).unwrap()
+    }
+
+    #[test]
+    fn stereo_solo_separate_tracks_and_clean_restart() {
+        let (mut worker, mut out) = pair(RATE, "3");
+        let frame = std::array::from_fn(|i| (i + 1) as f32 / 32.0);
+        for _ in 0..200 {
+            worker.ring.push((0, frame)).unwrap();
+        }
+        let mut stereo = [0.0; 2];
+        out.drain(&mut stereo, 2);
+        assert_eq!(stereo, [8.5 / 32.0; 2]);
+        out.track = Some(15);
+        out.drain(&mut stereo, 2);
+        assert_eq!(stereo, [0.5; 2]);
+        out.track = None;
+        let mut surround = [0.0; 18];
+        out.drain(&mut surround, 18);
+        assert_eq!(surround[..CH], frame);
+        assert_eq!(surround[16..], [0.0, 0.0]);
+        worker.reset();
+        out.drain(&mut surround, 18);
+        assert_eq!(surround, [0.0; 18]);
+        assert_eq!(out.ring.slots(), 0);
+    }
+
+    #[test]
+    fn startup_preserves_the_first_sample_and_exact_reserve_with_a_large_callback() {
+        for rate in [44_100, 48_000, 96_000] {
+            let (mut w, mut out) = pair(rate, "5");
+            let reserve = w.prime;
+            let mut buf = vec![1.0; 512 * CH];
+            for i in 0..reserve {
+                w.ring.push((0, [(i + 1) as f32; CH])).unwrap();
+            }
+            out.drain(&mut buf, CH);
+            assert!(buf.iter().all(|&x| x == 0.0));
+            for i in reserve..reserve + 120 {
+                w.ring.push((0, [(i + 1) as f32; CH])).unwrap();
+            }
+            out.drain(&mut buf, CH);
+            assert!(buf[..392 * CH].iter().all(|&x| x == 0.0));
+            assert_eq!(buf[392 * CH], 1.0);
+            assert_eq!(buf[512 * CH - 1], 120.0);
+            assert_eq!(out.ring.slots(), reserve);
+            for i in reserve + 120..reserve + 632 {
+                w.ring.push((0, [(i + 1) as f32; CH])).unwrap();
+            }
+            out.drain(&mut buf, CH);
+            assert_eq!(buf[0], 121.0);
+            assert_eq!(buf[512 * CH - 1], 632.0);
+            assert_eq!(out.ring.slots(), reserve);
+            assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn restart_across_wrap_keeps_the_first_sample_of_the_new_stream() {
+        let (mut w, mut out) = pair(RATE, "2");
+        // Wrap the physical read cursor, then leave an incomplete old callback.
+        let mut buf = [0.0; 64 * CH];
+        for _ in 0..36 {
+            for _ in 0..64 {
+                w.ring.push((0, [0.25; CH])).unwrap();
+            }
+            out.drain(&mut buf, CH);
+        }
+        w.reset();
+        for i in 0..192 {
+            w.ring.push((1, [i as f32; CH])).unwrap();
+        }
+        out.drain(&mut buf, CH);
+        for (i, frame) in buf.chunks_exact(CH).enumerate() {
+            assert_eq!(frame, [i as f32; CH]);
+        }
+        assert_eq!(out.ring.slots(), 128);
+        assert_eq!(w.stats.drained_generation.load(Ordering::Acquire), 1);
+        assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn hold_a_skewed_second_flow_then_conceal_only_the_missing_half() {
+        let (mut worker, _out) = pair(RATE, "5");
+        for n in 0..4 {
+            net::test_packet(&mut worker.timeline, 0, n);
+            worker.pump().unwrap();
+        }
+        assert_eq!(worker.timeline.missing, 0);
+        net::test_packet(&mut worker.timeline, 1, 0);
+        worker.pump().unwrap();
+        assert_eq!(worker.timeline.depth(), 3 * MS);
+        for n in 4..6 {
+            net::test_packet(&mut worker.timeline, 0, n);
+            worker.pump().unwrap();
+        }
+        assert_eq!(worker.timeline.missing, MS as u64);
+    }
+
+    // Two independent clocks. No timer sleeps or dependence on the host scheduler.
+    #[test]
+    fn all_channels_stay_aligned_through_opposite_clock_offsets() {
+        for (rate, ppm, quantum) in [
+            (48000, 250, 64),
+            (44100, -250, 64),
+            (96000, 250, 64),
+            (48000, -500, 128),
+            (48000, 500, 512),
+            (44100, -500, 512),
+            (96000, 500, 512),
+            (48000, -250, 1024),
+        ] {
+            let (mut w, mut out) = pair(rate, "5");
+            let mut owed = 0i64;
+            let mut buf = vec![0.0; quantum * CH];
+            for n in 0..20_000 {
+                for flow in [1, 0] {
+                    net::test_packet(&mut w.timeline, flow, n);
+                    w.pump().unwrap();
+                }
+                owed += i64::from(rate) * (1_000_000 + ppm);
+                while owed >= quantum as i64 * 1_000_000_000 {
+                    owed -= quantum as i64 * 1_000_000_000;
+                    out.drain(&mut buf, CH);
+                    if n > 100 {
+                        for (channel, sample) in buf[..CH].iter().enumerate() {
+                            let expected = (channel + 1) as f32 / 128.0;
+                            assert!((sample - expected).abs() < 0.0001);
+                        }
+                    }
+                }
+            }
+            assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
+            assert_eq!(w.overflow, 0, "rate {rate} ppm {ppm} quantum {quantum}");
+            assert_eq!(w.timeline.missing, 0);
+            assert!(w.stats.frames.load(Ordering::Relaxed) > rate as usize * 19);
+            assert!(w.correction * ppm as f64 > 0.0);
+            assert_eq!(w.catchup_ms, 0, "rate {rate} ppm {ppm} quantum {quantum}");
+        }
+    }
+
+    // Two independent sample clocks. A sustained fault in either
+    // direction must recover without discarding or replaying a block.
+    #[test]
+    fn sustained_clock_slew_does_not_force_a_playout_reset() {
+        for (quantum, speed) in [(64, -1), (128, -1), (512, -1), (64, 1), (128, 1), (512, 1)] {
+            let (mut w, mut out) = pair(RATE, "4");
+            let mut buf = vec![0.0; quantum * CH];
+            let mut owed = 0i64;
+            let mut peak: f64 = 0.0;
+            for n in 0..25_000u32 {
+                let ppm = speed
+                    * match n {
+                        0..=4999 => 0,
+                        5000..=6999 => 10_000,
+                        7000..=9999 => 7_000,
+                        10000..=14999 => 4_000,
+                        15000..=17999 => 2_000,
+                        _ => 0,
+                    };
+                for f in 0..2 {
+                    net::test_packet(&mut w.timeline, f, n);
+                    w.pump().unwrap();
+                }
+                owed += MS as i64 * (1_000_000 - ppm);
+                while owed >= quantum as i64 * 1_000_000 {
+                    owed -= quantum as i64 * 1_000_000;
+                    out.drain(&mut buf, CH);
+                }
+                if n >= 5000 {
+                    peak = peak.max(w.filtered.abs());
+                }
+            }
+            let under = w.stats.under.load(Ordering::Relaxed);
+            eprintln!("quantum={quantum} direction={speed} under={under} overflow={} peak_error_ms={:.3} final_error_ms={:.3} extra_ms={}", w.overflow,peak/48.0,w.filtered/48.0,w.catchup_ms);
+            assert_eq!((under, w.overflow), (0, 0));
+            assert!(w.catchup_ms > 0);
+            assert!(peak < 4.0 * MS as f64);
+            assert!(w.filtered.abs() < MS as f64);
+        }
+    }
+
+    #[test]
+    fn genuine_loss_keeps_the_unaffected_flow_playing() {
+        for quantum in [64, 128, 512] {
+            let (mut worker, mut out) = pair(RATE, "5");
+            let mut buf = vec![0.0; quantum * CH];
+            let mut due = 0;
+            let mut losses = 0;
+            for n in 0..10_000 {
+                for flow in 0..2 {
+                    if flow == 1 && n % 251 == 190 {
+                        losses += 1;
+                        continue;
+                    }
+                    net::test_packet(&mut worker.timeline, flow, n);
+                    worker
+                        .pump_with(u64::from(n) * 1000, |_, f, us| {
+                            assert_eq!(f, 1);
+                            assert!(us <= 750);
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                due += MS;
+                while due >= quantum {
+                    due -= quantum;
+                    out.drain_at(&mut buf, CH, u64::from(n) * 1000);
+                    if n > 100 {
+                        assert!(
+                            buf.chunks_exact(CH)
+                                .all(|frame| (frame[7] - 0.0625).abs() < 0.0001),
+                            "quantum {quantum} ms {n}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(worker.timeline.missing, losses * MS as u64);
+            assert_eq!(worker.stats.under.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    // Two separately delayed packets per millisecond, including a sequence wrap.
+    // Count partial output blocks as well as short or missing network input.
+    fn jitter_trial(ms: &str, quantum: usize, stagger: u32) -> (usize, u64, u64, u64, usize) {
+        let (mut w, mut out) = pair(RATE, ms);
+        let mut events = Vec::new();
+        for n in 0..66_000u32 {
+            for f in 0..2usize {
+                let delay = match (n + f as u32) % 3000 {
+                    0 | 1 => 3100,
+                    2..=4 => 2300,
+                    5..=34 => 1500,
+                    // An isolated delayed half surrounded by on-time traffic.
+                    1500 if f == 1 => 3100,
+                    _ => (n * 43 + f as u32 * 7) % 150,
+                };
+                events.push((n * 1000 + stagger * f as u32 + delay, f, n));
+            }
+        }
+        events.sort_unstable();
+        let mut next = 0;
+        let mut bad = 0;
+        let mut buf = vec![0.0; quantum * CH];
+        for callback in 0..66 * 48000 / quantum {
+            let now = (callback * quantum) as u64 * 1_000_000 / 48000;
+            while next < events.len() && u64::from(events[next].0) <= now {
+                let (ts, flow, n) = events[next];
+                net::test_packet(&mut w.timeline, flow, n);
+                next += 1;
+                w.pump_with(u64::from(ts), |q, port, wait| {
+                    while let Some(&(arrival, f, index)) = events.get(next) {
+                        if f != port || u64::from(arrival) > (u64::from(ts) + wait).min(now) {
+                            break;
+                        }
+                        net::test_packet(q, f, index);
+                        next += 1;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+            out.drain_at(&mut buf, CH, now);
+            if callback > 20
+                && buf
+                    .iter()
+                    .enumerate()
+                    .any(|(i, sample)| (sample - (i % CH + 1) as f32 / 128.0).abs() > 0.0001)
+            {
+                bad += 1;
+            }
+        }
+        (
+            w.stats.under.load(Ordering::Relaxed),
+            w.timeline.late,
+            w.timeline.missing,
+            w.overflow,
+            bad,
+        )
+    }
+
+    #[test]
+    fn four_and_five_ms_absorb_reordering_and_3100_us_bursts() {
+        for quantum in [64, 128] {
+            for ms in ["4", "5"] {
+                for offset in [0, 500] {
+                    assert_eq!(
+                        jitter_trial(ms, quantum, offset),
+                        (0, 0, 0, 0, 0),
+                        "{ms} ms, {quantum} frames, {offset} us stagger"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "prints a timing sweep, including deliberately undersized buffers"]
+    fn jitter_sweep() {
+        eprintln!("ms frames (underruns, late, missing flow frames, overflows, bad output blocks)");
+        for quantum in [64, 128] {
+            for ms in ["2", "3", "4", "5"] {
+                for offset in [0, 500] {
+                    eprintln!(
+                        "{ms} {quantum} {offset}us {:?}",
+                        jitter_trial(ms, quantum, offset)
+                    );
+                }
+            }
+        }
+    }
+}

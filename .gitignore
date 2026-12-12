@@ -5,3 +5,5 @@ target/
 *.raw
 *.log
 .DS_Store
+
+/tx/spante-tx

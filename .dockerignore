@@ -1,0 +1,6 @@
+.git
+**/target
+**/out
+tx/spante-tx
+**/*.raw
+**/*.log

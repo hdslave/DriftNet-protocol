@@ -1,0 +1,697 @@
+// MIT OR Apache-2.0. See LICENSE-MIT, LICENSE-APACHE.
+use crate::Args;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use std::collections::VecDeque;
+use std::io;
+use std::net::{Ipv4Addr, UdpSocket};
+use std::time::{Duration, Instant};
+
+pub const CH: usize = 16;
+pub const RATE: u32 = 48000;
+pub const MS: usize = 48;
+pub type Frame = [f32; CH];
+const MAX_DEPTH: usize = MS * 110;
+const SOURCE_GUARD: Duration = Duration::from_millis(100);
+
+pub struct Datagram<'a> {
+    flow: usize,
+    bytes: &'a [u8],
+    arrival: Instant,
+}
+
+fn open_socket(args: &Args, port: u16) -> io::Result<UdpSocket> {
+    let ip = args.group;
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    if ip.is_multicast() {
+        sock.set_reuse_address(true)?;
+    }
+    // Some macOS configurations cap socket buffers below 8 MiB.
+    if sock.set_recv_buffer_size(1024 * 1024).is_err() {
+        sock.set_recv_buffer_size(256 * 1024)?;
+    }
+    let bind = if ip.is_multicast() {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        ip
+    };
+    sock.bind(&std::net::SocketAddr::from((bind, port)).into())?;
+    if ip.is_multicast() {
+        sock.join_multicast_v4(&ip, &args.interface)?;
+    }
+    Ok(sock.into())
+}
+
+pub fn interactive() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
+        }
+        // SAFETY: Darwin sys/qos.h defines QOS_CLASS_USER_INTERACTIVE as
+        // 0x21. Relative priority 0 is valid. Affects only the calling thread.
+        if unsafe { pthread_set_qos_class_self_np(0x21, 0) } != 0 {
+            eprintln!("could not request interactive scheduling");
+        }
+    }
+}
+
+pub struct Receiver {
+    sockets: Vec<UdpSocket>,
+    next: usize,
+    buf: Vec<u8>,
+}
+
+impl Receiver {
+    fn read_port(&mut self, flow: usize, timeline: &mut Timeline) -> io::Result<bool> {
+        match self.sockets[flow].recv(&mut self.buf) {
+            Ok(len) => {
+                self.next = (flow + 1) % self.sockets.len();
+                timeline.insert(Datagram {
+                    flow,
+                    arrival: Instant::now(),
+                    bytes: &self.buf[..len],
+                });
+                Ok(true)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    // Only a single missing half at the edge of its playout window gets
+    // this last chance. Darwin poll rounds timeouts to whole milliseconds.
+    #[cfg(unix)]
+    pub fn recover(&mut self, timeline: &mut Timeline, flow: usize, us: u64) -> io::Result<()> {
+        use rustix::event::{fd_set_insert, fd_set_num_elements, select, FdSetElement};
+        use std::os::fd::AsRawFd;
+
+        let fd = self.sockets[flow].as_raw_fd();
+        let mut set = [FdSetElement::default(); 32];
+        if fd_set_num_elements(1, fd + 1) > set.len() {
+            return Ok(());
+        }
+        let end = Instant::now() + Duration::from_micros(us);
+        for _ in 0..8 {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() || timeline.missing_half() != Some(flow) {
+                break;
+            }
+            let timeout = Timespec {
+                tv_sec: 0,
+                tv_nsec: left.subsec_nanos().into(),
+            };
+            fd_set_insert(&mut set, fd);
+            // SAFETY: the set contains only the open socket held by self
+            // and has space for every descriptor through fd.
+            match unsafe { select(fd + 1, Some(&mut set), None, None, Some(&timeout)) } {
+                Ok(0) | Err(rustix::io::Errno::INTR) => break,
+                Err(e) => return Err(e.into()),
+                Ok(_) => {
+                    self.read_port(flow, timeline)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub fn recover(&mut self, timeline: &mut Timeline, flow: usize, _us: u64) -> io::Result<()> {
+        self.read_port(flow, timeline).map(|_| ())
+    }
+
+    // A scheduling stall can leave a burst queued on both ports. Drain
+    // already available halves before expiring a gap. Never wait for the
+    // second port or let a busy socket starve playout or the stop deadline.
+    pub fn receive(&mut self, timeline: &mut Timeline) -> io::Result<()> {
+        let n = self.sockets.len();
+        let mut fds = [
+            PollFd::new(&self.sockets[0], PollFlags::IN),
+            PollFd::new(&self.sockets[n - 1], PollFlags::IN),
+        ];
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 20_000_000,
+        };
+        match poll(&mut fds[..n], Some(&timeout)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => return Ok(()),
+            Err(e) => return Err(e.into()),
+            _ => (),
+        }
+        let first = if n == 1 || !fds[self.next].revents().is_empty() {
+            self.next
+        } else {
+            1 - self.next
+        };
+        if !self.read_port(first, timeline)? || n == 1 {
+            return Ok(());
+        }
+        drain_available(timeline, |q| {
+            let preferred = self.next;
+            Ok(self.read_port(preferred, q)? || self.read_port(1 - preferred, q)?)
+        })
+    }
+}
+
+// One packet has already been read. With one flow ahead a single
+// complete pair does not mean the remaining halves are missing.
+fn drain_available(
+    timeline: &mut Timeline,
+    mut read: impl FnMut(&mut Timeline) -> io::Result<bool>,
+) -> io::Result<()> {
+    for _ in 1..32 {
+        if timeline.depth() == MS && timeline.complete(MS) || !read(timeline)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub fn listen(args: &Args) -> io::Result<Receiver> {
+    interactive();
+    let port = args.port.unwrap_or(if args.split { 5004 } else { 16160 });
+    let mut sockets = vec![open_socket(args, port)?];
+    if args.split {
+        sockets.push(open_socket(args, port + 2)?);
+    }
+    for socket in &sockets {
+        socket.set_nonblocking(true)?;
+    }
+    eprintln!(
+        "listening on {} UDP {}{}",
+        args.group,
+        port,
+        if args.split {
+            format!(" and {}", port + 2)
+        } else {
+            String::new()
+        }
+    );
+    Ok(Receiver {
+        sockets,
+        next: 0,
+        buf: vec![0; 65536],
+    })
+}
+
+pub fn ready() -> io::Result<()> {
+    if let Ok(path) = std::env::var("SPANTE_READY_FILE") {
+        std::fs::write(path, "ready")?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Source {
+    ssrc: Option<u32>,
+    last: Option<(u16, u32, Instant)>,
+}
+
+// Absolute deviation of the observed inter-packet interval from the RTP interval.
+// Separate clocks per flow. Saturate the last 25 us bin but preserve the true max.
+struct Jitter {
+    bins: Vec<u64>,
+    n: u64,
+    max: u64,
+}
+
+impl Jitter {
+    fn add(&mut self, us: u64) {
+        self.n += 1;
+        self.max = self.max.max(us);
+        self.bins[(us / 25).min(2000) as usize] += 1;
+    }
+
+    fn percentile(&self, permille: u64) -> u64 {
+        let mut sum = 0;
+        for (i, count) in self.bins.iter().enumerate() {
+            sum += count;
+            if sum * 1000 >= self.n * permille {
+                return if i == 2000 {
+                    self.max
+                } else {
+                    self.max.min(i as u64 * 25 + 24)
+                };
+            }
+        }
+        self.max
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    samples: Frame,
+    mask: u8,
+}
+
+pub struct Timeline {
+    split: bool,
+    sources: [Source; 2],
+    retired: [Option<(u32, Instant)>; 2],
+    frames: VecDeque<Slot>,
+    cursor: Option<u32>,
+    played: bool,
+    joined_mid_pair: bool,
+    pub leading_partial: bool,
+    pub packets: [u64; 2],
+    pub missing: u64,
+    pub late: u64,
+    pub invalid: u64,
+    pub restarts: u64,
+    pub duplicates: u64,
+    jitter: Jitter,
+}
+
+impl Timeline {
+    pub fn new(split: bool) -> Self {
+        Self {
+            split,
+            sources: Default::default(),
+            retired: [None; 2],
+            frames: VecDeque::with_capacity(MAX_DEPTH),
+            cursor: None,
+            played: false,
+            joined_mid_pair: false,
+            leading_partial: false,
+            packets: [0; 2],
+            missing: 0,
+            late: 0,
+            invalid: 0,
+            restarts: 0,
+            duplicates: 0,
+            jitter: Jitter {
+                bins: vec![0; 2001],
+                n: 0,
+                max: 0,
+            },
+        }
+    }
+
+    pub fn depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn early_tail(&self) -> bool {
+        self.split && self.frames.back().is_some_and(|slot| slot.mask == 1)
+    }
+
+    pub fn missing_half(&self) -> Option<usize> {
+        match self.frames.front()?.mask {
+            1 if self.split => Some(1),
+            2 if self.split => Some(0),
+            _ => None,
+        }
+    }
+
+    // A listener joining between staggered sends can see only the trailing
+    // half of a timestamp. Wait out reordering first. Never trim a marked
+    // stream start, a later gap, or a file capture.
+    pub fn align_live_start(&mut self) -> bool {
+        if self.played
+            || !self.joined_mid_pair
+            || self.restarts != 0
+            || self.depth() < 2 * MS
+            || !self.frames.iter().take(MS).all(|s| s.mask == 2)
+            || !self.frames.iter().skip(MS).take(MS).all(|s| s.mask == 3)
+        {
+            return false;
+        }
+        self.frames.drain(..MS);
+        self.cursor = self.cursor.map(|c| c.wrapping_add(MS as u32));
+        self.played = true;
+        self.leading_partial = true;
+        true
+    }
+
+    pub fn complete(&self, count: usize) -> bool {
+        let mask = if self.split { 3 } else { 1 };
+        self.frames.len() >= count && self.frames.iter().take(count).all(|s| s.mask == mask)
+    }
+
+    pub fn report(&self) {
+        eprintln!("rx: packets={:?} missing_flow_frames={} late={} invalid={} duplicates={} resets={} leading_partial={} interval_error_us p99={} p999={} max={}",
+            self.packets,self.missing,self.late,self.invalid,self.duplicates,self.restarts,self.leading_partial,
+            self.jitter.percentile(990),self.jitter.percentile(999),self.jitter.max);
+    }
+
+    // Keep the playout cursor in wrapping RTP time. A new SSRC retires both flows
+    // together. A discontinuity never allocates a timestamp-sized silence gap.
+    pub fn insert(&mut self, d: Datagram) {
+        let f = d.flow;
+        let b = d.bytes;
+        let width = if self.split { 8 } else { CH };
+        if b.len() <= 12
+            || b[0] != 0x80
+            || b[1] & 0x7f != 96
+            || (b.len() - 12) % (3 * width) != 0
+            || (self.split && b.len() != 12 + 3 * width * MS)
+            || b.len() > 12 + 256 * CH * 3
+        {
+            self.invalid += 1;
+            return;
+        }
+        let seq = u16::from_be_bytes(b[2..4].try_into().unwrap());
+        let ts = u32::from_be_bytes(b[4..8].try_into().unwrap());
+        let ssrc = u32::from_be_bytes(b[8..12].try_into().unwrap());
+        let count = (b.len() - 12) / (3 * width);
+        let diff = ts.wrapping_sub(self.cursor.unwrap_or(ts)) as i32;
+        // A new session rotates both SSRCs. A delayed packet on the
+        // other port can otherwise fill the new pair before its peer
+        // arrives, even when the two takes use identical timestamps.
+        if self.retired[f].is_some_and(|(old, t)| {
+            ssrc == old && d.arrival.saturating_duration_since(t) < SOURCE_GUARD
+        }) {
+            self.invalid += 1;
+            return;
+        }
+        let changed = self.sources[f].ssrc.is_some_and(|s| s != ssrc);
+        if changed
+            && b[1] & 128 == 0
+            && self.sources[f]
+                .last
+                .is_some_and(|(_, _, t)| d.arrival.saturating_duration_since(t) < SOURCE_GUARD)
+        {
+            self.invalid += 1;
+            return;
+        }
+        if changed || diff > (MAX_DEPTH - count) as i32 {
+            if changed && self.split {
+                for (retired, source) in self.retired.iter_mut().zip(&self.sources) {
+                    if let Some(old) = source.ssrc {
+                        *retired = Some((old, d.arrival));
+                    }
+                }
+            }
+            self.frames.clear();
+            self.sources = Default::default();
+            self.cursor = None;
+            self.played = false;
+            self.restarts += 1;
+        } else if self.split && diff % MS as i32 != 0 {
+            // Relative alignment survives arbitrary RTP start times and
+            // u32 rollover. Never interleave two different sample grids.
+            self.invalid += 1;
+            return;
+        }
+        if self.cursor.is_none() {
+            self.joined_mid_pair = self.split && f == 1 && b[1] & 128 == 0;
+        }
+        let cursor = self.cursor.get_or_insert(ts);
+        let mut offset = ts.wrapping_sub(*cursor) as i32;
+        if offset < 0 {
+            if !self.played && offset >= -(MAX_DEPTH as i32 - self.frames.len() as i32) {
+                for _ in offset..0 {
+                    self.frames.push_front(Slot::default());
+                }
+                *cursor = ts;
+                offset = 0;
+            } else {
+                self.late += 1;
+                if offset <= -(count as i32) {
+                    return;
+                }
+            }
+        }
+        let source = &mut self.sources[f];
+        source.ssrc = Some(ssrc);
+        if let Some((prev, stamp, t)) = source.last {
+            if seq == prev.wrapping_add(1) {
+                let actual = d.arrival.saturating_duration_since(t).as_micros() as u64;
+                let expected = u64::from(ts.wrapping_sub(stamp)) * 1_000_000 / u64::from(RATE);
+                self.jitter.add(actual.abs_diff(expected));
+            }
+        }
+        source.last = Some((seq, ts, d.arrival));
+        self.packets[f] += 1;
+        let end = (offset + count as i32) as usize;
+        if end > self.frames.len() {
+            self.frames.resize_with(end, Slot::default);
+        }
+        let mut fresh = false;
+        for (i, raw) in b[12..].chunks_exact(width * 3).enumerate() {
+            let index = offset + i as i32;
+            if index < 0 {
+                continue;
+            }
+            let slot = &mut self.frames[index as usize];
+            if slot.mask & (1 << f) != 0 {
+                continue;
+            }
+            slot.mask |= 1 << f;
+            fresh = true;
+            for (c, s) in raw.chunks_exact(3).enumerate() {
+                let sample = i32::from_be_bytes([s[0], s[1], s[2], 0]);
+                slot.samples[f * width + c] = sample as f32 / 2147483648.0;
+            }
+        }
+        if !fresh {
+            self.duplicates += 1;
+        }
+    }
+
+    pub fn pop(&mut self) -> Frame {
+        let slot = self.frames.pop_front().unwrap();
+        self.played = true;
+        self.cursor = self.cursor.map(|c| c.wrapping_add(1));
+        self.missing += (if self.split { 2 } else { 1 }) - u64::from(slot.mask.count_ones());
+        slot.samples
+    }
+}
+
+#[cfg(test)]
+pub fn test_packet(q: &mut Timeline, flow: usize, n: u32) {
+    let mut bytes = [0; 12 + MS * 8 * 3];
+    bytes[0] = 0x80;
+    bytes[1] = 96;
+    bytes[2..4].copy_from_slice(&(n as u16).to_be_bytes());
+    bytes[4..8].copy_from_slice(&(n * MS as u32).to_be_bytes());
+    bytes[11] = flow as u8 + 1;
+    for (i, s) in bytes[12..].chunks_exact_mut(3).enumerate() {
+        s[0] = (flow * 8 + i % 8 + 1) as u8;
+    }
+    q.insert(Datagram {
+        flow,
+        bytes: &bytes,
+        arrival: Instant::now(),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn send(q: &mut Timeline, flow: usize, ssrc: u32, seq: u16, ts: u32, level: u8) {
+        let mut bytes = [0; 12 + MS * 8 * 3];
+        bytes[0] = 0x80;
+        bytes[1] = if seq == 0 { 0xe0 } else { 96 };
+        bytes[2..4].copy_from_slice(&seq.to_be_bytes());
+        bytes[4..8].copy_from_slice(&ts.to_be_bytes());
+        bytes[8..12].copy_from_slice(&ssrc.to_be_bytes());
+        for s in bytes[12..].chunks_exact_mut(3) {
+            s[0] = level;
+        }
+        q.insert(Datagram {
+            flow,
+            bytes: &bytes,
+            arrival: Instant::now(),
+        });
+    }
+
+    #[test]
+    fn live_join_only_trims_an_unmarked_leading_high_half() {
+        for seq in [0, 70] {
+            let mut q = Timeline::new(true);
+            send(&mut q, 1, 2, seq, 0, 8);
+            send(&mut q, 0, 1, seq + 1, 48, 2);
+            assert!(!q.align_live_start());
+            send(&mut q, 1, 2, seq + 1, 48, 8);
+            assert_eq!(q.align_live_start(), seq != 0);
+            assert_eq!(q.leading_partial, seq != 0);
+            if seq == 0 {
+                assert_eq!(q.pop()[0], 0.0);
+                assert_eq!(q.missing, 1);
+                continue;
+            }
+            assert_eq!(q.depth(), MS);
+            assert_eq!(q.pop()[0], 2.0 / 128.0);
+            for _ in 1..MS {
+                q.pop();
+            }
+            send(&mut q, 1, 2, seq + 2, 96, 8);
+            send(&mut q, 0, 1, seq + 3, 144, 2);
+            send(&mut q, 1, 2, seq + 3, 144, 8);
+            assert!(!q.align_live_start());
+            assert_eq!(q.pop()[0], 0.0);
+            assert_eq!(q.missing, 1);
+        }
+    }
+
+    #[test]
+    fn drain_backlogged_second_port_before_concealing_a_burst() {
+        // Model an already queued burst. Sending on localhost does not
+        // guarantee the kernel has delivered all ten before the first poll.
+        let mut q = Timeline::new(true);
+        for n in 0..10 {
+            test_packet(&mut q, 0, n);
+        }
+        test_packet(&mut q, 1, 0);
+        let mut available = 1..10;
+        drain_available(&mut q, |q| {
+            if let Some(n) = available.next() {
+                test_packet(q, 1, n);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+        .unwrap();
+        assert!(q.complete(10 * MS));
+        assert_eq!(q.packets, [10, 10]);
+    }
+
+    #[test]
+    fn a_busy_port_has_a_bounded_drain() {
+        let mut q = Timeline::new(true);
+        test_packet(&mut q, 0, 0);
+        drain_available(&mut q, |q| {
+            test_packet(q, 0, q.packets[0] as u32);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(q.packets, [32, 0]);
+    }
+
+    #[test]
+    fn delayed_half_is_recovered_from_the_correct_udp_socket() {
+        let sockets: Vec<_> = (0..2)
+            .map(|_| {
+                let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                s.set_nonblocking(true).unwrap();
+                s
+            })
+            .collect();
+        let mut rx = Receiver {
+            sockets,
+            next: 0,
+            buf: vec![0; 65536],
+        };
+        let tx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut q = Timeline::new(true);
+        let mut packet = [0u8; 12 + MS * 8 * 3];
+        packet[0] = 128;
+        packet[1] = 96;
+        packet[12] = 16;
+        tx.send_to(&packet, rx.sockets[0].local_addr().unwrap())
+            .unwrap();
+        rx.receive(&mut q).unwrap();
+        assert_eq!(q.missing_half(), Some(1));
+        packet[12] = 32;
+        tx.send_to(&packet, rx.sockets[1].local_addr().unwrap())
+            .unwrap();
+        rx.recover(&mut q, 1, 10_000).unwrap();
+        assert!(q.complete(MS));
+        let x = q.pop();
+        assert_eq!((x[0], x[8]), (0.125, 0.25));
+        assert_eq!(q.missing, 0);
+    }
+
+    #[test]
+    fn swapped_flows_duplicates_and_wrap() {
+        let mut q = Timeline::new(true);
+        let ts = u32::MAX - 47;
+        send(&mut q, 1, 2, 65535, ts, 0x80);
+        send(&mut q, 1, 2, 65535, ts, 0x40);
+        send(&mut q, 1, 2, 0, 0, 0x20);
+        send(&mut q, 0, 1, 0, 0, 0x40);
+        send(&mut q, 0, 1, 65535, ts, 0x10);
+        assert!(q.complete(96));
+        for _ in 0..48 {
+            let x = q.pop();
+            assert_eq!(x[..8], [0.125; 8]);
+            assert_eq!(x[8..], [-1.0; 8]);
+        }
+        assert_eq!(q.pop()[15], 0.25);
+        assert_eq!((q.duplicates, q.late, q.missing, q.restarts), (1, 0, 0, 0));
+    }
+
+    #[test]
+    fn conceal_only_the_missing_half_and_drop_late_data() {
+        let mut q = Timeline::new(true);
+        send(&mut q, 1, 2, 1, 48, 0x40);
+        for _ in 0..MS {
+            let x = q.pop();
+            assert_eq!(x[..8], [0.0; 8]);
+            assert_eq!(x[8..], [0.5; 8]);
+        }
+        send(&mut q, 0, 1, 1, 48, 0x40);
+        assert_eq!((q.depth(), q.late, q.missing), (0, 1, 48));
+    }
+
+    #[test]
+    fn a_delayed_half_from_the_previous_session_cannot_enter_the_new_take() {
+        for first in 0..2 {
+            let mut q = Timeline::new(true);
+            send(&mut q, 0, 1, 0, 0, 0x10);
+            send(&mut q, 1, 2, 0, 0, 0x20);
+            for _ in 0..MS {
+                q.pop();
+            }
+            let second = 1 - first;
+            send(&mut q, first, 3 + first as u32, 0, 48, 0x40);
+            send(&mut q, second, 1 + second as u32, 1, 48, 0x10);
+            assert!(!q.complete(MS));
+            send(&mut q, second, 3 + second as u32, 0, 48, 0x40);
+            // A delayed duplicate of the old marker must not reset us again.
+            send(&mut q, first, 1 + first as u32, 0, 0, 0x10);
+            assert!(q.complete(MS));
+            assert_eq!((q.restarts, q.invalid), (1, 2));
+            assert_eq!(q.pop(), [0.5; CH]);
+        }
+    }
+
+    #[test]
+    fn reject_split_packets_that_would_shift_one_group_by_a_sample() {
+        let mut q = Timeline::new(true);
+        send(&mut q, 0, 1, 0, 10, 0x40);
+        send(&mut q, 1, 2, 0, 11, 0x10);
+        send(&mut q, 1, 2, 0, 10, 0x40);
+        assert_eq!(q.invalid, 1);
+        assert_eq!(q.depth(), MS);
+        for _ in 0..MS {
+            assert_eq!(q.pop(), [0.5; CH]);
+        }
+    }
+
+    #[test]
+    fn reject_invalid_packets_bound_discontinuities_and_restart_cleanly() {
+        let mut q = Timeline::new(true);
+        for size in [0, 12, 13, 1163, 1165, 9000] {
+            let mut bytes = vec![0; size];
+            if size >= 12 {
+                bytes[0] = 128;
+                bytes[1] = 96;
+            }
+            q.insert(Datagram {
+                flow: 0,
+                bytes: &bytes,
+                arrival: Instant::now(),
+            });
+        }
+        assert_eq!(q.invalid, 6);
+        send(&mut q, 0, 1, 0, 0, 0x40);
+        send(&mut q, 0, 1, 1, 1_000_000_000, 0x20);
+        assert_eq!(q.depth(), MS);
+        send(&mut q, 0, 3, 0, 1, 0x10);
+        assert_eq!(q.restarts, 2);
+        assert_eq!(q.pop()[2], 0.125);
+    }
+}

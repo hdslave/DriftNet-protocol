@@ -1,0 +1,182 @@
+# Measuring the SP-16 link
+
+## Two flows, one timeline
+
+| Tracks | UDP | Encoding | Packet duration | Payload |
+| --- | --- | --- | --- | --- |
+| 1–8 | 5004 | RTP PT 96, L24/48000/8 | 1 ms | 1152 bytes |
+| 9–16 | 5006 | RTP PT 96, L24/48000/8 | 1 ms | 1152 bytes |
+
+In split mode each packet contains the 12-byte RTP v2 header and 48 frames
+of interleaved big-endian samples. The first packet has the marker bit set.
+The two streams have independent SSRCs, aligned timestamps and a common
+48 kHz sample clock. Each RTP timestamp advances by 48 modulo 2^32.
+Uncompressed audio takes 18.432 Mbit/s before headers.
+
+The receiver accepts this fixed two-port profile. Both flows must have the same
+RTP time base. It does not negotiate arbitrary stream configurations. Use only
+one sender per port pair and destination. The original v0 test uses one port,
+a single 16-channel payload and variable frame counts.
+
+The DriftOS engine runs at 44.1 kHz. Its audio thread copies one 64-frame
+post-fader block per track to a bounded single-producer queue. A separate
+worker converts all tracks together to 48 kHz and sends the two packets. In
+direct mode the worker paces against the unadjusted local oscillator
+(`CLOCK_MONOTONIC_RAW` when available, otherwise `CLOCK_MONOTONIC`).
+For each sleep it translates the remaining interval to a monotonic deadline,
+then checks the media clock again. Engine and MIDI timing are unchanged.
+In external clock mode timestamps count 48 kHz ticks from the TAI epoch modulo 2^32. This mode
+requires a separately disciplined UTC system clock and correct offset.
+Neither mode changes the unit's clock or configures its network.
+
+The sender targets one packet per flow per millisecond. When data is
+available, the first flow goes out half a millisecond ahead of the second.
+Both carry the same presentation timestamp. Each subsequent direct pair
+advances by 48 samples even if a delayed producer needs a new send deadline.
+When enough audio is queued, the worker prepares the next pair during the
+previous send's wake-up. It estimates the queue fill at the normal preparation
+time so early conversion does not add a buffering target. If audio is still
+pending the worker sleeps until the normal preparation slot.
+At startup and after a hard reset the sender can trim stale input to the
+size of its priming buffer. It reports those blocks separately.
+
+The receiver polls both ports together. Packets are placed by timestamp.
+At the reorder limit the network worker can wait up to 250 µs for a
+missing half. If the newest pair has only its early packet, the worker
+allows another 500 µs for the trailing flow. It leaves 250 µs for conversion
+before the predicted callback that needs the samples. It can count one
+extra callback only when the ring already holds enough frames to cover it.
+No waiting happens in the callback. The controller accounts for sampling
+the queue just before each 1 ms push, targeting the requested reserve
+after a callback. At startup the first available frames can occupy the end
+of a device callback. The prefix is silent, the first sample is retained
+and the requested reserve stays queued. File capture commits complete
+pairs immediately. Capture reports a failure if packets were late,
+a gap needed silence or the stream reset. The partial file is retained.
+A missing half becomes silence on only those eight tracks when its reorder
+window expires. Out-of-date packets are discarded. Discontinuities have a
+bounded memory cost. In paired mode the receiver rejects an off-grid
+timestamp and remembers the previous source IDs for 100 ms across a source
+change so delayed packets cannot mix adjacent takes during that interval.
+All tracks go through the same rate converter and
+clock correction. A lock-free ring separates it from CoreAudio.
+
+## Choosing a buffer
+
+Begin with `--latency-ms 5`. This is a receiver target. Actual latency also
+includes the engine period and sender queue, conversion filter delays,
+network transport and device buffering. At 48 kHz a callback of 512 frames
+spans 10.67 ms. A callback of 64 frames spans 1.33 ms.
+
+1. Check `quantum` on the chosen output. By default the device keeps its
+   current setting. If the device supports it, explicitly request
+   `--device-frames 128` and then `--device-frames 64`. This can change the
+   shared CoreAudio device buffer and affect other applications. Check the
+   reported quantum after each change.
+2. Run all tracks for at least a minute with an active UI. Use
+   `--live --silent --seconds 60` to exercise CoreAudio silently, then
+   run the same settings while monitoring at a suitable level.
+3. With the device buffer fixed, try 4, 3 and 2 ms. Repeat promising settings
+   with the busiest project. Increase the buffer to 8 or 12 ms if necessary.
+   Use the lowest repeatable setting with zero missing frames, late packets,
+   underruns, overflows and resets. Check that all 16 peaks are active with
+   a known signal. An idle channel can legitimately have a zero peak.
+4. Measure actual one-way latency by recording the same transient from the
+   hardware output and the Mac return against one recording clock. Compare
+   the sample positions, allowing for converter and interface delays.
+
+### Repeat the test on your own network
+
+Start the sender with measurable audio on every track. Use a looping
+pattern, exercise the display and leave the device buffer fixed. From the
+Spante directory run the following command.
+
+```sh
+python3 proof/tune.py --seconds 60 --repeat 2 --latencies 5 4 3 2
+```
+
+This runs the silent CoreAudio path twice per setting. Each run checks both
+packet counts, continuity and activity on all 16 tracks. The logs are kept
+under `proof/out/`. The recommended setting must pass every run without
+extra clock correction. If every continuous trial needed extra correction,
+the tool prints the lowest continuous setting and exits unsuccessfully.
+Use `--device-frames 128` or `--device-frames 64` only if you intend to
+change the shared CoreAudio buffer. The tuner checks the reported period
+against the request. Omit the option to keep the device setting.
+To check a larger receiver buffer, supply `--latencies 12 8 5`.
+For multicast, also supply
+`--group 239.16.0.16 --interface <Mac Ethernet IPv4>`. Use `--device` to
+select a specific output. Check the sender's shutdown report separately.
+
+## Reading the reports
+
+- `packets` reports the accepted packet count on each port. A difference of
+  one at the end of a timed run can be an in-flight pair. `missing_flow_frames`
+  counts frames per absent flow at playout. Divide by 48 for full missing
+  packets in the paired profile. When live monitoring joins a running stream
+  between the two sends, `leading_partial=true` reports that playout began
+  at the next complete pair after waiting for reordering. This only applies
+  to an unmarked trailing half at startup. File capture retains partials.
+- `interval_error_us` reports p99, p99.9 and maximum absolute packet interval
+  error relative to RTP time, calculated separately per flow then combined.
+  These values include receive scheduling. They cannot measure one-way delay.
+- `fifo` is the ready-to-play device frame count, `reorder` counts network
+  frames awaiting assembly, and `ratio` is the device-to-network rate ratio
+  including drift correction. `under` counts short callbacks after priming.
+  `overflow` is a queue reset to shed excess latency.
+- Normal clock correction stays within ±0.1%. If the smoothed queue error
+  exceeds 1.5 ms, the receiver can lower the conversion ratio by up to
+  0.98% or raise it by up to 1% to protect continuity. This can affect pitch.
+  `peak_ppm` is the maximum absolute correction in parts per million.
+  `catchup_ms` counts input milliseconds outside the normal range in either
+  direction.
+  If this keeps climbing, check both clocks before relying on the link.
+  Raw file capture bypasses this correction.
+- The sender's shutdown report includes the real scheduling grant, send
+  deadline error per packet, queue drops, restarts and socket errors.
+  `clock` reports the timing source and `prepared_early` counts pairs
+  prepared without a separate wake-up. `trimmed` counts old source blocks
+  discarded during priming. `rebases`
+  counts direct-mode schedule changes while waiting for audio. If it lost audio
+  before transmission, more receiver buffering cannot restore that audio.
+
+## Reproducible checks
+
+From the repository root with a C compiler, Python 3 and Rust installed:
+
+```sh
+make -C tx
+cargo build --manifest-path rx/Cargo.toml --release --locked --features live
+cargo test --manifest-path rx/Cargo.toml --release --locked --features live
+python3 proof/loopback.py --file --seconds 15 --latencies 5
+python3 proof/loopback.py --coreaudio --seconds 60 --latencies 5 4 3 2
+python3 proof/loopback.py --seconds 60 --latencies 5
+```
+
+The first loopback compares every captured byte with the original test
+signal. The second opens the default output, runs the real callback and
+zeros its final output. The last uses a 48-frame timer and all 16 output
+channels. It can underrun if the timer thread is descheduled. No soundcard
+is opened in that test. The harness exits nonzero if any trial fails.
+
+To compare receiver settings independently of host scheduling, run
+
+```sh
+cargo test --manifest-path rx/Cargo.toml --release --locked jitter_sweep -- --ignored --nocapture
+```
+
+The sweep simulates 66 seconds per setting at 48 kHz with 64- and 128-frame
+callbacks, both simultaneous packets and DriftOS's 500 µs spacing. The
+standalone split test sender uses the same 500 µs spacing. The sweep
+injects packets up to 3.1 ms late and counts discontinuities
+and incorrect track levels. It prints results even for undersized buffers.
+The regular tests require clean output at 4 and 5 ms for both callback sizes.
+They include an isolated 3.1 ms delay on one port as well as delayed bursts.
+A separate loss test removes packets from one flow and verifies continuity
+on the other at callback sizes of 64, 128 and 512 frames.
+
+The Docker v0 proof uses `./proof/run-proof.sh` with the selected Docker
+context. It creates a unique network and output directory, removes its
+containers and network, and preserves the logs and raw files in `proof/out/`.
+All the loopback tests use generated audio. None validates the SP-16's
+physical Ethernet, analog audio or synchronization to a PTP grandmaster.
