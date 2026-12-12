@@ -1,0 +1,7 @@
+out/
+target/
+*.o
+*.wav
+*.raw
+*.log
+.DS_Store
