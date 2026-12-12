@@ -12,25 +12,26 @@ Physical SP-16 latency and AES67 interoperability still need validation.
 
 1. Install the Spante package and restart the Mac so CoreAudio loads the
    device. Open **Spante** from Applications. Allow local network access.
-2. Connect both endpoints to the same trusted wired IPv4 network. Choose
-   the Mac's Ethernet address. Audio is unencrypted.
-3. On the SP-16 open **UTILITY → AUDIO → NETWORK AUDIO** in a build of
-   [DriftOS](https://github.com/hdslave/DriftOS) with Spante support.
-   With the route **OFF**, enter the four parts of that address in
-   **MAC IP 1–4**, then switch **SPANTE 16 TRACKS** to **MAC IP**.
-   Alternatively select **MULTICAST** at both ends on an isolated network.
-4. In Spante select **DAW · 16 channels** and **Spante 16**, then
-   **Start routing**. The meters show received audio. **Silent test** runs
-   the receive path on a stereo device without playing it or feeding the DAW.
-5. Set the DAW to 48 kHz. Choose **Spante 16** as its input and your usual
+2. Connect the SP-16 and Mac to the same trusted LAN. Wired Ethernet
+   is recommended for both. Use a [DriftOS](https://github.com/hdslave/DriftOS)
+   build with Spante Auto support. **UTILITY → AUDIO → NETWORK AUDIO**
+   defaults to **AUTO**. The SP-16 advertises itself without sending audio.
+3. In Spante, select the SP-16 under **Auto**. The app opens **Spante 16**
+   and starts the stream. Check the 16 meters. Use **Silent test** to check
+   a stereo device without playing audio. Stop before switching modes.
+4. Set the DAW to 48 kHz. Choose **Spante 16** as its input and your usual
    audio interface for output. Assign mono inputs 1–16 to 16 tracks in
    numerical order and arm them. Keep the receiver running while recording.
    Never route the DAW mix back into Spante 16.
 
-Start with a 5 ms receive reserve and a 128-frame device period if available.
-Try 64 frames, then 4 ms, only after a clean test with all tracks active.
+Start with a 5 ms receive reserve and leave the device buffer at **Current**.
+Try 128 or 64 frames, then 4 ms, only after a clean test with all tracks active.
 If you hear gaps or see interruptions, try 8 or 12 ms. The reserve is only
 part of total latency. See [Mac setup and validation](mac/README.md).
+
+Audio is unencrypted. Only use Auto on a trusted network. Choose **OFF**
+on the SP-16 to disable discovery and streaming. **Mac IP** and **Multicast**
+remain available for networks that block discovery broadcasts.
 
 ## Build the Mac package
 

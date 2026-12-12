@@ -16,6 +16,9 @@ struct Args {
     /// Multicast group or local bind address (0.0.0.0 for unicast).
     #[arg(long, default_value = "239.16.0.16")]
     group: Ipv4Addr,
+    /// Only accept audio from the selected sender on both ports.
+    #[arg(long)]
+    source: Option<Ipv4Addr>,
     /// Local interface IPv4 address for multicast membership.
     #[arg(long, default_value = "0.0.0.0")]
     interface: Ipv4Addr,

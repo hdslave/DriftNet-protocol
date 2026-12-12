@@ -7,7 +7,7 @@ private let muted = Color(white: 0.69)
 private let plate = Color(red: 0.113, green: 0.128, blue: 0.147)
 private let canvas = Color(red: 0.065, green: 0.075, blue: 0.092)
 
-struct MeterRack: View {
+struct MeterRack: View, Equatable {
     let values: [Double]
 
     var body: some View {
@@ -45,7 +45,11 @@ struct Content: View {
 
     private var daw: Bool { bridge.route.mode == .daw }
     private var status: String {
-        if !bridge.running { return bridge.scanning ? "Scanning" : "Stopped" }
+        if !bridge.running {
+            if bridge.scanning { return "Scanning" }
+            if bridge.route.input == .auto { return bridge.samplers.isEmpty ? "Searching" : "Ready" }
+            return "Stopped"
+        }
         if !bridge.receiving { return "Waiting for audio" }
         return daw ? "Routing" : "Testing silently"
     }
@@ -89,26 +93,40 @@ struct Content: View {
     private var input: some View {
         VStack(alignment: .leading, spacing: 10) {
             caption("01    ETHERNET INPUT")
-            Picker("Route", selection: $bridge.route.multicast) {
-                Text("Mac IP").tag(false)
-                Text("Multicast").tag(true)
+            Picker("Route", selection: $bridge.route.input) {
+                ForEach(Input.allCases, id: \.self) { input in Text(input.rawValue).tag(input) }
             }.labelsHidden().pickerStyle(.segmented)
-            HStack {
-                Picker("Network interface", selection: $bridge.route.ip) {
-                    Text(bridge.route.multicast ? "Select interface" : "All interfaces").tag("")
-                    ForEach(bridge.interfaces) { port in
-                        Text("\(port.name)    \(port.address)").tag(port.address)
+            if bridge.route.input == .auto {
+                Menu {
+                    ForEach(bridge.samplers, id: \.self) { unit in
+                        Button(unit.label) { bridge.select(unit) }
                     }
-                }.labelsHidden().frame(maxWidth: .infinity)
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(bridge.route.ip, forType: .string)
-                } label: { Image(systemName: "doc.on.doc") }
-                .help("Copy Mac IP address").disabled(bridge.route.ip.isEmpty)
+                } label: {
+                    Text(bridge.route.unit?.label ?? (bridge.samplers.isEmpty ? "Looking for an SP-16…" : "Select your SP-16"))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .disabled(bridge.samplers.isEmpty)
+                Text(bridge.running ? (bridge.receiving ? "Receiving via Ethernet   ·   Auto" : "Connecting to SP-16…") :
+                     (bridge.samplers.isEmpty ? "Use the same LAN and set DriftOS to AUTO." : "Select an SP-16 to start."))
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(mint)
+            } else {
+                HStack {
+                    Picker("Network interface", selection: $bridge.route.ip) {
+                        Text(bridge.route.multicast ? "Select interface" : "All interfaces").tag("")
+                        ForEach(bridge.interfaces) { port in
+                            Text("\(port.name)    \(port.address)").tag(port.address)
+                        }
+                    }.labelsHidden().frame(maxWidth: .infinity)
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(bridge.route.ip, forType: .string)
+                    } label: { Image(systemName: "doc.on.doc") }
+                    .help("Copy Mac IP address").disabled(bridge.route.ip.isEmpty)
+                }
+                Text(bridge.route.multicast ? "DriftOS   →   MULTICAST   ·   239.16.0.16" :
+                     (bridge.route.ip.isEmpty ? "Choose a wired address to show the Mac IP." : "DriftOS   →   MAC IP   ·   \(bridge.route.ip)"))
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(mint)
             }
-            Text(bridge.route.multicast ? "DriftOS   →   MULTICAST   ·   239.16.0.16" :
-                 (bridge.route.ip.isEmpty ? "Choose a wired address to show the Mac IP." : "DriftOS   →   MAC IP   ·   \(bridge.route.ip)"))
-                .font(.system(size: 12, weight: .medium)).foregroundStyle(mint)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -139,7 +157,9 @@ struct Content: View {
 
     private var notice: some View {
         HStack(spacing: 10) {
-            if !bridge.message.isEmpty {
+            if !bridge.discoveryAvailable && bridge.route.input == .auto {
+                Text("Discovery port 52167 is busy. Close any other copy of Spante and reopen the app.").foregroundStyle(.orange)
+            } else if !bridge.message.isEmpty {
                 Text(bridge.message).foregroundStyle(.orange).lineLimit(2)
             } else if daw && bridge.eligible.isEmpty && !bridge.scanning {
                 Text("Spante 16 isn’t available. Run the Spante installer, restart macOS and refresh devices. Silent test works now.")
@@ -175,7 +195,7 @@ struct Content: View {
                     Spacer()
                     Text("L24   /   48 kHz   /   UDP 5004 + 5006").font(.system(size: 11, design: .monospaced)).foregroundStyle(muted)
                 }
-                MeterRack(values: bridge.meter.peaks)
+                MeterRack(values: bridge.meter.peaks).equatable()
                 Divider()
                 HStack(spacing: 12) {
                     counter("PAIRS", String(min(bridge.meter.left, bridge.meter.right)))
@@ -208,9 +228,9 @@ struct Content: View {
         .sheet(isPresented: $showHelp) {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Record all 16 tracks").font(.title2.bold())
-                Text("1. Connect both devices to a trusted wired network. Choose your Ethernet IP in Spante.")
-                Text("2. On DriftOS, open Utility → Audio → Network Audio. With Spante off, enter the four Mac IP numbers and choose MAC IP. For multicast, choose MULTICAST on both ends.")
-                Text("3. Select Spante 16 and click Start routing. Start at 5 ms. Use 8 or 12 ms if there are interruptions. The reserve is only part of total latency.")
+                Text("1. Connect both devices to the same trusted wired network. Allow local network access on this Mac.")
+                Text("2. Open Spante and select your SP-16 under Auto. The bundled Spante 16 device is selected automatically. DriftOS defaults to AUTO in Utility → Audio → Network Audio.")
+                Text("3. Start with 5 ms of reserve. Use 8 or 12 ms if you hear gaps. The reserve is only part of total latency.")
                 Text("4. Set your DAW input to Spante 16 at 48 kHz. Choose separate speakers or headphones for output. Assign mono inputs 1–16 to 16 separate tracks and arm them. Monitor only through the DAW.")
                 Text("Use Silent test to check the network without sending audio to a DAW or speakers.").foregroundStyle(muted)
                 HStack {
@@ -224,7 +244,12 @@ struct Content: View {
 }
 
 #if !SMOKE
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+
 @main struct Spante: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var bridge = Bridge(helper: Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("spante-rx"))
     var body: some Scene {
         Window("Spante", id: "spante") {

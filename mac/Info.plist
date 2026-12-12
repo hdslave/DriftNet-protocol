@@ -7,11 +7,11 @@
  <key>CFBundleName</key><string>Spante</string>
  <key>CFBundlePackageType</key><string>APPL</string>
  <key>CFBundleIconFile</key><string>Spante.icns</string>
- <key>CFBundleShortVersionString</key><string>0.2.0</string>
- <key>CFBundleVersion</key><string>2</string>
+ <key>CFBundleShortVersionString</key><string>0.3.0</string>
+ <key>CFBundleVersion</key><string>3</string>
  <key>LSMinimumSystemVersion</key><string>14.0</string>
  <key>NSHighResolutionCapable</key><true/>
- <key>NSLocalNetworkUsageDescription</key><string>Receive 16 audio tracks from DriftOS on your local network.</string>
+ <key>NSLocalNetworkUsageDescription</key><string>Discover your SP-16 and receive 16 audio tracks from DriftOS on your local network.</string>
  <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>
 </plist>

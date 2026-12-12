@@ -1,5 +1,31 @@
 # Measuring the SP-16 link
 
+## Automatic selection
+
+Auto works on one IPv4 broadcast domain. Use a trusted LAN. The return
+challenge checks reachability. It provides no user authentication or
+encryption. With no existing address the SP-16 can use its system DHCP
+client to add a temporary address. The Mac uses its existing network settings.
+
+The control protocol uses ASCII datagrams with single spaces and no line
+ending. The Mac binds UDP 52167. The SP-16 uses one ephemeral port on the
+wired address. Each side replies to the source address and port. Both
+identifiers below are 16 lowercase hex digits.
+
+| Message | Direction and action |
+| --- | --- |
+| `SPANTE1 SP16 id` | The available unit broadcasts once per second. |
+| `SPANTE1 SELECT id` | The Mac requests this unit after opening both media ports and starting the device callback. |
+| `SPANTE1 OFFER id key` | The unit reserves the peer for two seconds and sends its random challenge. |
+| `SPANTE1 BUSY id` | Another peer holds the reservation or stream. |
+| `SPANTE1 PLAY key` | The Mac confirms, then renews once per second. The unit streams to the validated peer. |
+| `SPANTE1 STOP key` | The Mac releases the stream. Four seconds without renewal also release it. |
+
+The app passes `--source` to the receiver so only the selected address can
+prime either flow or update its timeline. The unit pauses announcements
+and address scans during a take. The audio callback never runs discovery,
+DHCP, resampling or networking.
+
 ## Two flows, one timeline
 
 | Tracks | UDP | Encoding | Packet duration | Payload |
@@ -18,7 +44,7 @@ RTP time base. It does not negotiate arbitrary stream configurations. Use only
 one sender per port pair and destination. The original v0 test uses one port,
 a single 16-channel payload and variable frame counts.
 
-The DriftOS engine runs at 44.1 kHz. Its audio thread copies one 64-frame
+The DriftOS engine runs at 44.1 kHz. When streaming, it copies one 64-frame
 post-fader block per track to a bounded single-producer queue. A separate
 worker converts all tracks together to 48 kHz and sends the two packets. In
 direct mode the worker paces against the unadjusted local oscillator
@@ -27,7 +53,7 @@ For each sleep it translates the remaining interval to a monotonic deadline,
 then checks the media clock again. Engine and MIDI timing are unchanged.
 In external clock mode timestamps count 48 kHz ticks from the TAI epoch modulo 2^32. This mode
 requires a separately disciplined UTC system clock and correct offset.
-Neither mode changes the unit's clock or configures its network.
+Neither pacing mode changes the unit's clock.
 
 The sender targets one packet per flow per millisecond. When data is
 available, the first flow goes out half a millisecond ahead of the second.
@@ -38,7 +64,11 @@ previous send's wake-up. It estimates the queue fill at the normal preparation
 time so early conversion does not add a buffering target. If audio is still
 pending the worker sleeps until the normal preparation slot.
 At startup and after a hard reset the sender can trim stale input to the
-size of its priming buffer. It reports those blocks separately.
+size of its priming buffer. It reports those blocks separately. A full
+tap queue drops network blocks while the engine keeps running. An isolated
+local UDP send error increments the error counter and leaves the session
+intact. The controller checks for a sustained outage after 64 consecutive
+failed sends. A successful send clears that condition.
 
 The receiver polls both ports together. Packets are placed by timestamp.
 At the reorder limit the network worker can wait up to 250 µs for a

@@ -14,7 +14,7 @@ cp LICENSE-MIT LICENSE-APACHE "$res/"
 plutil -lint "$app/Contents/Info.plist"
 cp rx/target/release/spante-rx "$bin/spante-rx"
 swiftc -swift-version 5 -target "$(uname -m)-apple-macos14.0" -parse-as-library -O -whole-module-optimization \
-    mac/Bridge.swift mac/Spante.swift -o "$bin/Spante"
+    mac/Discovery.swift mac/Bridge.swift mac/Spante.swift -o "$bin/Spante"
 codesign --force --sign - "$bin/spante-rx"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
@@ -40,7 +40,7 @@ for item in items:
 p.write_bytes(plistlib.dumps(items))
 PY
 installer="out/Spante-$(uname -m).pkg"
-pkgbuild --root "$root" --identifier com.hdslave.Spante.package --version 0.2.0 \
+pkgbuild --root "$root" --identifier com.hdslave.Spante.package --version 0.3.0 \
   --ownership recommended --install-location / --component-plist "$stage/bundles.plist" "$installer"
 pkgutil --payload-files "$installer" | grep -E '/MacOS/(Spante|Spante16|spante-rx)$'
 echo "$PWD/$installer"

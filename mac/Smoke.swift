@@ -5,16 +5,20 @@ import SwiftUI
 import AppKit
 
 @main struct Smoke {
+    // This deliberately exceeds the unit's four-second lease. Audio and
+    // control must stay live while the main run loop is unavailable.
+    @MainActor static func holdUI() { Thread.sleep(forTimeInterval: 4.5) }
+
     @MainActor static func main() async throws {
         _ = NSApplication.shared
         let mock = Device.table("2\t48000\tStereo\n16\t48000\tLoop\n")
-        var config = Route(device: "Stereo")
+        var config = Route(device: "Stereo", input: .manual)
         precondition(config.arguments(devices: mock) == nil)
         config.device = "Loop"
         let args = config.arguments(devices: mock)!
         precondition(args.contains("--multichannel") && args.contains("--device-exact"))
         precondition(!args.contains("--silent") && !args.contains("--device-frames"))
-        config.multicast = true
+        config.input = .multicast
         precondition(config.arguments(devices: mock) == nil)
         config.ip = "10.0.1.5"
         let group = config.arguments(devices: mock)!
@@ -29,7 +33,16 @@ import AppKit
         let settings = UserDefaults(suiteName: key)!
         defer { settings.removePersistentDomain(forName: key) }
         let helper = home.appendingPathComponent("out/Spante.app/Contents/MacOS/spante-rx")
-        let b = Bridge(helper: helper, defaults: settings)
+        let b = Bridge(helper: helper, defaults: settings, local: true)
+        let sender = ControlPort(port: 0, local: true)!
+        let other = ControlPort(port: 0, local: true)!
+        let mac = Sampler(id: "", ip: "127.0.0.1", port: ControlPort.service)
+        let unit = Sampler(id: "1234567890abcdef", ip: mac.ip, port: sender.port)
+        let keyText = "fedcba0987654321"
+        precondition(b.discoveryAvailable && b.route.input == .auto)
+        sender.send("SPANTE1 SP16 bad", to: mac)
+        sender.send("SPANTE1 SP16 " + unit.id, to: mac)
+        sender.send("SPANTE1 SP16 " + unit.id, to: mac)
         b.refresh()
         for _ in 0..<100 where b.scanning { try await Task.sleep(nanoseconds: 50_000_000) }
         guard !b.devices.isEmpty else { fatalError("No outputs \(b.message)") }
@@ -43,10 +56,29 @@ import AppKit
         b.chooseDevice()
         b.interfaces = [Endpoint(name: "Loopback", address: "127.0.0.1")]
         b.route.ip = "127.0.0.1"
-        b.start()
+        for _ in 0..<60 where b.samplers.isEmpty { try await Task.sleep(nanoseconds: 50_000_000) }
+        precondition(b.samplers == [unit] && !b.canStart && sender.read() == nil)
+        b.select(unit)
+        precondition(b.running && b.route.arguments(devices: b.devices)!.contains("--source"))
         defer { b.stop() }
         for _ in 0..<100 where b.meter.quantum == 0 && b.running { try await Task.sleep(nanoseconds: 50_000_000) }
         guard b.running && b.meter.quantum > 0 else { fatalError("No callback \(b.message)") }
+        func awaitPacket(_ expected: String) async throws {
+            for _ in 0..<60 {
+                if let (msg, ip, port) = sender.read(), msg == expected && ip == mac.ip && port == mac.port { return }
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            fatalError("Missing control packet: \(expected)")
+        }
+        try await awaitPacket("SPANTE1 SELECT " + unit.id)
+        let offer = "SPANTE1 OFFER " + unit.id + " " + keyText
+        other.send(offer, to: mac)
+        sender.send("SPANTE1 OFFER " + unit.id + " bad", to: mac)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        precondition(sender.read() == nil && other.read() == nil)
+        sender.send(offer, to: mac)
+        try await awaitPacket("SPANTE1 PLAY " + keyText)
+        print("PASS — automatic discovery, selection, challenge and source filtering")
         let source = Process()
         source.executableURL = home.appendingPathComponent("tx/spante-tx")
         source.arguments = ["-g", "127.0.0.1", "-p", "5004", "-s", "-d", "19"]
@@ -64,6 +96,16 @@ import AppKit
             step += 1
             try await Task.sleep(nanoseconds: 100_000_000)
             maxPeaks = zip(maxPeaks, b.meter.peaks).map(max)
+            if step == 50 && CommandLine.arguments.contains("--stall-ui") {
+                while sender.read() != nil {}
+                holdUI()
+                var count = 0
+                while let (msg, _, _) = sender.read() {
+                    if msg == "SPANTE1 PLAY " + keyText { count += 1 }
+                }
+                precondition(count >= 4)
+                print("PASS — UI held for 4.5 seconds with", count, "renewals")
+            }
             if step == 30 && b.receiving {
                 let view = NSHostingView(rootView: Content(bridge: b).environment(\.colorScheme, .dark))
                 renderedView = view
@@ -89,10 +131,18 @@ import AppKit
         print("Rendered window", captured)
         guard stillSending && b.running && b.receiving && min(report.left, report.right) >= 14900 && report.frames > 0 &&
               maxPeaks.allSatisfy({ $0 > 0.79 && $0 < 0.81 }) else { print("Lost stream", b.running, b.message); b.stop(); exit(1) }
+        var renewals = 0
+        while let (text, _, _) = sender.read() {
+            if text == "SPANTE1 PLAY " + keyText { renewals += 1 }
+        }
+        precondition(renewals >= (CommandLine.arguments.contains("--stall-ui") ? 3 : 10))
         b.stop()
+        try await awaitPacket("SPANTE1 STOP " + keyText)
+        print("PASS — renewals", renewals, "and explicit disconnect")
         source.waitUntilExit()
         try await Task.sleep(nanoseconds: 300_000_000)
         precondition(!b.running && !b.receiving)
+        b.route.input = .manual
         b.start()
         try await Task.sleep(nanoseconds: 500_000_000)
         guard b.running && !b.receiving && b.meter.quantum > 0 else { fatalError("Restart failed \(b.message)") }

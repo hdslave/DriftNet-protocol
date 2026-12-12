@@ -61,15 +61,19 @@ pub fn interactive() {
 
 pub struct Receiver {
     sockets: Vec<UdpSocket>,
+    source: Option<Ipv4Addr>,
     next: usize,
     buf: Vec<u8>,
 }
 
 impl Receiver {
     fn read_port(&mut self, flow: usize, timeline: &mut Timeline) -> io::Result<bool> {
-        match self.sockets[flow].recv(&mut self.buf) {
-            Ok(len) => {
+        match self.sockets[flow].recv_from(&mut self.buf) {
+            Ok((len, addr)) => {
                 self.next = (flow + 1) % self.sockets.len();
+                if self.source.is_some_and(|ip| addr.ip() != ip) {
+                    return Ok(false);
+                }
                 timeline.insert(Datagram {
                     flow,
                     arrival: Instant::now(),
@@ -199,6 +203,7 @@ pub fn listen(args: &Args) -> io::Result<Receiver> {
     );
     Ok(Receiver {
         sockets,
+        source: args.source,
         next: 0,
         buf: vec![0; 65536],
     })
@@ -576,6 +581,30 @@ mod tests {
     }
 
     #[test]
+    fn foreign_audio_cannot_prime_or_reset_either_flow() {
+        let mut rx = Receiver {
+            sockets: (0..2)
+                .map(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+                .collect(),
+            source: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            next: 0,
+            buf: vec![0; 65536],
+        };
+        let tx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut q = Timeline::new(true);
+        let mut packet = [0u8; 12 + MS * 8 * 3];
+        packet[0] = 128;
+        packet[1] = 96;
+        for flow in 0..2 {
+            tx.send_to(&packet, rx.sockets[flow].local_addr().unwrap())
+                .unwrap();
+            assert!(!rx.read_port(flow, &mut q).unwrap());
+        }
+        assert_eq!(q.packets, [0, 0]);
+        assert_eq!(q.depth(), 0);
+    }
+
+    #[test]
     fn delayed_half_is_recovered_from_the_correct_udp_socket() {
         let sockets: Vec<_> = (0..2)
             .map(|_| {
@@ -586,6 +615,7 @@ mod tests {
             .collect();
         let mut rx = Receiver {
             sockets,
+            source: Some(Ipv4Addr::LOCALHOST),
             next: 0,
             buf: vec![0; 65536],
         };
