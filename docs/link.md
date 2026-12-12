@@ -55,14 +55,17 @@ In external clock mode timestamps count 48 kHz ticks from the TAI epoch modulo 2
 requires a separately disciplined UTC system clock and correct offset.
 Neither pacing mode changes the unit's clock.
 
-The sender targets one packet per flow per millisecond. When data is
-available, the first flow goes out half a millisecond ahead of the second.
-Both carry the same presentation timestamp. Each subsequent direct pair
+The sender targets one packet per flow per millisecond. Direct unicast
+sends the two packets back to back in the same worker wake. Multicast
+and externally clocked routes schedule them half a millisecond apart.
+Both packets carry the same presentation timestamp. Each subsequent direct pair
 advances by 48 samples even if a delayed producer needs a new send deadline.
 When enough audio is queued, the worker prepares the next pair during the
 previous send's wake-up. It estimates the queue fill at the normal preparation
 time so early conversion does not add a buffering target. If audio is still
-pending the worker sleeps until the normal preparation slot.
+pending the worker sleeps until the normal preparation slot. If an outstanding
+pair is 20 ms overdue, the worker clears old converter history and starts a
+fresh stream. Moving a send deadline cannot extend that timeout.
 At startup and after a hard reset the sender can trim stale input to the
 size of its priming buffer. It reports those blocks separately. A full
 tap queue drops network blocks while the engine keeps running. An isolated
@@ -90,6 +93,10 @@ reordering. If the returning port is behind, a valid packet that missed
 the shortened window but falls within the configured reserve also reopens
 the normal window for subsequent packets. The expired packet is discarded.
 This lets either group recover while the other eight keep playing.
+If both flows disappear and the device runs out of samples, live playout
+counts the missing pairs without queuing the same silence a second time.
+It retains a surviving half and clears the rate converter's history at
+the gap. File capture still preserves gaps on the recording timeline.
 The clock controller counts frames waiting for their partner even after a
 complete pair leaves the queue. This keeps a steady delay between ports
 from driving the sample rate correction.
@@ -135,7 +142,8 @@ Spante directory run the following command.
 python3 proof/tune.py --seconds 60 --repeat 2 --latencies 5 4 3 2
 ```
 
-This runs the silent CoreAudio path twice per setting. Each run checks both
+This runs the silent CoreAudio path twice per setting with the app's worker
+scheduling request and meter queue. Each run checks both
 packet counts, continuity and activity on all 16 tracks. The logs are kept
 under `proof/out/`. The recommended setting must pass every run without
 extra clock correction. If every continuous trial needed extra correction,
@@ -210,7 +218,7 @@ cargo test --manifest-path rx/Cargo.toml --release --locked jitter_sweep -- --ig
 ```
 
 The sweep simulates 66 seconds per setting at 48 kHz with 64- and 128-frame
-callbacks, both simultaneous packets and DriftOS's 500 µs spacing. The
+callbacks, both simultaneous packets and 500 µs spacing. The
 standalone split test sender uses the same 500 µs spacing. The sweep
 injects packets up to 3.1 ms late and counts discontinuities
 and incorrect track levels. It prints results even for undersized buffers.

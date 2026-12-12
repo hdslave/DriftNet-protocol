@@ -11,21 +11,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def check(log, status, seconds, device_frames=None):
     packets = re.findall(r"packets=\[(\d+), (\d+)\]", log)
-    peaks = re.findall(r"peaks=\[([^\]]+)\]", log)
-    if not packets or not peaks:
+    meters = [line.split() for line in log.splitlines() if line.startswith("M1 ")]
+    if not packets or not meters:
         return "no complete receiver report"
     if status:
         return "receiver error or discontinuity"
     if device_frames is not None:
-        periods = set(map(int, re.findall(r"quantum=(\d+)f", log)))
+        periods = {int(row[8]) for row in meters if len(row) == 28 and row[8] != "0"}
+        periods.update(map(int, re.findall(r"quantum=(\d+)f", log)))
         if periods != {device_frames}:
             return f"requested {device_frames} frames, observed {sorted(periods)}"
     # Permit startup and one pending pair at the end of the timed window.
     if min(map(int, packets[-1])) < seconds * 1000 - 100:
         return "short stream"
     active = set()
-    for row in peaks:
-        for i, value in enumerate(row.split(",")):
+    for row in meters:
+        if len(row) != 28:
+            return "incomplete meter snapshot"
+        for i, value in enumerate(row[12:]):
             if float(value) > 0:
                 active.add(i + 1)
     silent = sorted(set(range(1, 17)) - active)
@@ -54,7 +57,9 @@ def main():
     root.mkdir(exist_ok=True)
     run = Path(tempfile.mkdtemp(dir=root, prefix="tune-"))
     print(f"Silent CoreAudio trials, logs in {run}", flush=True)
-    cmd = [ROOT / "rx/target/release/spante-rx", "--split", "--live", "--silent",
+    # The app runs with a bounded meter queue and a time-constrained worker.
+    # Use the same scheduling path and keep logging off that worker.
+    cmd = [ROOT / "rx/target/release/spante-rx", "--split", "--live", "--silent", "--meters",
            "--seconds", str(args.seconds), "--group", args.group, "--interface", args.interface,
            "--port", str(args.port)]
     if args.device:
@@ -67,7 +72,7 @@ def main():
         for ms in args.latencies:
             path = run / f"{trial}-{ms}ms.log"
             with path.open("w") as log:
-                result = subprocess.run(cmd + ["--latency-ms", str(ms)], stderr=log,
+                result = subprocess.run(cmd + ["--latency-ms", str(ms)], stdout=log, stderr=subprocess.STDOUT,
                                         timeout=args.seconds + 10)
             report = path.read_text()
             reason = check(report, result.returncode, args.seconds, args.device_frames)

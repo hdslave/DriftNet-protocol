@@ -1,22 +1,26 @@
-# Spante for Mac · 0.3.2
+# Spante for Mac · 0.3.3
 
 Record 16 separate mono tracks from a TORAIZ SP-16 in a Mac DAW over
 Ethernet. One installer includes the receiver and its **Spante 16** virtual
 audio device. A single SP-16 can feed one Mac in Auto mode.
 
-## Updating from 0.3.1
+## Updating from 0.3.1 or 0.3.2
 
-If you already use **SPANTE 16 TRACKS** in DriftOS, only the Mac needs
-this update. Quit Spante and your DAW. Install the new package over the
-previous version and restart the Mac once. Keep your existing track
-assignments. In Finder select **Applications → Spante**, press **Command-I**
-and confirm version 0.3.2.
+Quit Spante and your DAW. Install the 0.3.3 package over the previous
+version, restart the Mac once and keep the same DAW assignments. In
+Finder, select **Applications → Spante**, press **Command-I** and check
+that the version is **0.3.3**.
 
-This update fixes an issue that could leave tracks 1–8 or 9–16 silent
-after a network interruption. The receiver can now resume a returning
-group that trails the other group within the selected reserve. Audio
-lost during an interruption cannot be recovered. Check the recording
-before continuing a take.
+The Mac update works with existing DriftOS builds that support Spante
+Auto. It prevents a network outage from adding a second stretch of
+silence after the output buffer drains. It also keeps audio from the
+previous connection out of a restarted stream. Audio lost during an
+interruption stays missing. Check the recording before continuing a take.
+
+For the matching sampler fix, use a DriftOS build containing
+[the sender update](https://github.com/hdslave/DriftOS/commit/ab227e72eabbb120ebecfcf69e00a1b7faa650ac).
+After a long mixer stall, the sender discards stale samples and starts
+a fresh stream. The Mac installer leaves the SP-16 unchanged.
 
 ## Before installing
 
@@ -38,8 +42,8 @@ before continuing a take.
 
 ## Install once
 
-1. Download **Spante-0.3.2-macOS-arm64.pkg** and **SHA256SUMS.txt** from
-   [the Spante 0.3.2 release](https://github.com/hdslave/Spante/releases/tag/v0.3.2).
+1. Download **Spante-0.3.3-macOS-arm64.pkg** and **SHA256SUMS.txt** from
+   [the Spante 0.3.3 release](https://github.com/hdslave/Spante/releases/tag/v0.3.3).
    Choose the package under Assets. The source archives contain code.
 2. To check the download, open Terminal and run the commands below if the
    file is in Downloads. Compare the complete result with the package entry
@@ -47,7 +51,7 @@ before continuing a take.
 
    ```sh
    cd ~/Downloads
-   shasum -a 256 Spante-0.3.2-macOS-arm64.pkg
+   shasum -a 256 Spante-0.3.3-macOS-arm64.pkg
    ```
 
 3. Save your work and quit audio apps. Open the package in Finder, follow
@@ -150,7 +154,7 @@ stall longer than the available audio can cause a gap at any setting.
 **GAP FRAMES** and **LATE** are cumulative for the current stream.
 After recovery, check whether they keep increasing. Stop and restart to
 clear the counters. See the
-[measurement guide](https://github.com/hdslave/Spante/blob/v0.3.2/docs/link.md) for clock and packet diagnostics.
+[measurement guide](https://github.com/hdslave/Spante/blob/v0.3.3/docs/link.md) for clock and packet diagnostics.
 
 ## What gets installed and how to remove it
 
@@ -177,6 +181,8 @@ any aggregate you created for Spante in Audio MIDI Setup if no longer needed.
   restart. Use `--stall-ui` to hold the test UI for 4.5 seconds. Stop other
   Spante receivers first. Use `mac/test.sh 5 --flow-gap` to suppress
   the upper eight tracks for nine seconds and verify their return.
+  Combine the two with `mac/test.sh 5 --flow-gap --stall-ui` to check
+  renewals and the surviving inputs during the same interruption.
   The test source requests periodic scheduling. Append `--ordinary-source` to exercise a normal
   user-interactive sender. No device buffer setting is changed.
 - After installation, verify the actual DAW input with a known 16-track

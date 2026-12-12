@@ -50,7 +50,6 @@ impl Output {
     }
 
     fn drain_at(&mut self, dst: &mut [f32], channels: usize, now_us: u64) {
-        dst.fill(0.0);
         let frames = dst.len() / channels;
         self.stats.next_callback_us.store(
             now_us + frames as u64 * 1_000_000 / u64::from(self.rate),
@@ -60,25 +59,7 @@ impl Output {
         // Snapshot availability before the generation. The producer publishes
         // each complete conversion in a single commit, after its generation.
         // A concurrent reset must not consume a sample from a later stream.
-        let mut available = self.ring.slots();
-        let generation = self.stats.generation.load(Ordering::Acquire);
-        if self.generation != generation {
-            self.generation = generation;
-            self.playing = false;
-            if let Ok(chunk) = self.ring.read_chunk(available) {
-                let (a, b) = chunk.as_slices();
-                let stale = a
-                    .iter()
-                    .chain(b)
-                    .take_while(|(g, _)| *g != generation)
-                    .count();
-                chunk.commit(stale);
-                available -= stale;
-            }
-            self.stats
-                .drained_generation
-                .store(generation, Ordering::Release);
-        }
+        let available = self.current_frames(self.ring.slots());
         // Prime at a sample boundary, even on a large device period.
         // Right-align the first available audio and keep the requested
         // reserve. Never discard a leading transient to shorten startup.
@@ -87,35 +68,77 @@ impl Output {
         } else {
             let ready = available.saturating_sub(self.prime).min(frames);
             if ready == 0 {
+                dst.fill(0.0);
                 return;
             }
             self.playing = true;
             ready
         };
         let got = available.min(requested);
-        let dst = &mut dst[(frames - requested) * channels..];
+        let start = (frames - requested) * channels;
         // The callback is the sole consumer. There can only be more readable
         // samples than in the snapshot, never fewer.
         let Ok(chunk) = self.ring.read_chunk(got) else {
+            dst.fill(0.0);
             self.stats.stream_error.store(true, Ordering::Relaxed);
             return;
         };
         let (a, b) = chunk.as_slices();
-        for (out, (_, samples)) in dst.chunks_exact_mut(channels).zip(a.iter().chain(b)) {
-            if let Some(c) = self.track {
-                out[..2].fill(samples[c]);
-            } else if channels >= CH {
-                out[..CH].copy_from_slice(samples);
-            } else {
-                out[..2].fill(samples.iter().sum::<f32>() / CH as f32);
+        // The bundled device overwrites the whole buffer on a full
+        // callback. Clear padding, solo outputs and partial buffers.
+        if channels != CH || got * CH != dst.len() || self.track.is_some() {
+            dst.fill(0.0);
+        }
+        let (left, right) = dst[start..].split_at_mut(a.len() * channels);
+        for (src, dest) in [(a, left), (b, right)] {
+            for (out, (_, samples)) in dest.chunks_exact_mut(channels).zip(src) {
+                if let Some(c) = self.track {
+                    out[..2].fill(samples[c]);
+                } else if channels >= CH {
+                    out[..CH].copy_from_slice(samples);
+                } else {
+                    out[..2].fill(samples.iter().sum::<f32>() / CH as f32);
+                }
             }
         }
         chunk.commit_all();
         if got < requested {
-            self.stats.under.fetch_add(1, Ordering::Relaxed);
+            self.stats.under.fetch_add(1, Ordering::Release);
             self.playing = false;
         }
         self.stats.frames.fetch_add(got, Ordering::Relaxed);
+    }
+
+    fn current_frames(&mut self, available: usize) -> usize {
+        let generation = self.stats.generation.load(Ordering::Acquire);
+        if self.generation == generation {
+            return available;
+        }
+        // Acquire the tail again *after* the reset. The last write of the
+        // old stream may have landed between the initial snapshot and the
+        // generation load. If another reset races this one, retry next
+        // callback in silence. Never spin or consume a newer generation.
+        self.playing = false;
+        let available = self.ring.slots();
+        if self.stats.generation.load(Ordering::Acquire) != generation {
+            return 0;
+        }
+        let Ok(chunk) = self.ring.read_chunk(available) else {
+            self.stats.stream_error.store(true, Ordering::Relaxed);
+            return 0;
+        };
+        let (a, b) = chunk.as_slices();
+        let stale = a
+            .iter()
+            .chain(b)
+            .take_while(|(g, _)| *g != generation)
+            .count();
+        chunk.commit(stale);
+        self.generation = generation;
+        self.stats
+            .drained_generation
+            .store(generation, Ordering::Release);
+        available - stale
     }
 }
 
@@ -166,6 +189,7 @@ struct Worker {
     device_ms: usize,
     budget: usize,
     missing_run: [u8; 2],
+    observed_under: usize,
     over_target_ms: u8,
     base: f64,
     correction: f64,
@@ -223,6 +247,7 @@ impl Worker {
                 device_ms,
                 budget: args.latency_ms as usize * MS,
                 missing_run: [0; 2],
+                observed_under: 0,
                 over_target_ms: 0,
                 base,
                 correction: 0.0,
@@ -242,6 +267,11 @@ impl Worker {
         self.stats
             .generation
             .store(self.generation, Ordering::Release);
+        self.observed_under = self.stats.under.load(Ordering::Acquire);
+        self.reset_filter();
+    }
+
+    fn reset_filter(&mut self) {
         self.asrc.reset();
         self.missing_run = [0; 2];
         self.over_target_ms = 0;
@@ -260,6 +290,7 @@ impl Worker {
         mut retry: impl FnMut(&mut net::Timeline, usize, u64) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut retried = false;
+        let mut drained = false;
         while self.timeline.depth() >= MS {
             if !self.timeline.complete(MS) {
                 // Once three successive packets on one port really missed
@@ -304,6 +335,7 @@ impl Worker {
                             retry(&mut self.timeline, flow, spare)?;
                             if self.timeline.restarts != old {
                                 self.reset();
+                                drained = false;
                                 continue;
                             }
                         }
@@ -312,6 +344,19 @@ impl Worker {
                 if self.timeline.align_live_start() {
                     continue;
                 }
+            }
+            // One recovery per short callback, only after normal reordering.
+            // A final half may precede the hole. Deliver it and keep it in
+            // the ring when clearing the filter at the missing interval.
+            let under = self.stats.under.load(Ordering::Acquire);
+            if under != self.observed_under {
+                self.observed_under = under;
+                drained = self.ring.slots() == self.ring.buffer().capacity();
+            }
+            if drained && self.timeline.skip_drained_gap() {
+                drained = false;
+                self.reset_filter();
+                continue;
             }
             let incomplete = self.timeline.missing_half();
             for (index, run) in self.missing_run.iter_mut().enumerate() {
@@ -764,7 +809,7 @@ mod tests {
         out.drain(&mut stereo, 2);
         assert_eq!(stereo, [0.5; 2]);
         out.track = None;
-        let mut surround = [0.0; 18];
+        let mut surround = [1.0; 18];
         out.drain(&mut surround, 18);
         assert_eq!(surround[..CH], frame);
         assert_eq!(surround[16..], [0.0, 0.0]);
@@ -772,6 +817,25 @@ mod tests {
         out.drain(&mut surround, 18);
         assert_eq!(surround, [0.0; 18]);
         assert_eq!(out.ring.slots(), 0);
+    }
+
+    #[test]
+    fn short_callback_zeros_only_the_missing_tail_then_reprimes() {
+        let (mut w, mut out) = pair(RATE, "2");
+        for i in 0..160 {
+            w.ring.push((0, [i as f32; CH])).unwrap();
+        }
+        let mut data = [f32::NAN; 64 * CH];
+        out.drain(&mut data, CH);
+        out.drain(&mut data, CH);
+        out.drain(&mut data, CH);
+        for (i, frame) in data.chunks_exact(CH).enumerate() {
+            let expected = if i < 32 { (128 + i) as f32 } else { 0.0 };
+            assert_eq!(frame, [expected; CH]);
+        }
+        out.drain(&mut data, CH);
+        assert_eq!(data, [0.0; 64 * CH]);
+        assert_eq!(w.stats.under.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -801,6 +865,29 @@ mod tests {
             assert_eq!(buf[512 * CH - 1], 632.0);
             assert_eq!(out.ring.slots(), reserve);
             assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn final_old_commit_between_tail_snapshot_and_reset_is_never_played() {
+        let (mut w, mut out) = pair(RATE, "2");
+        for _ in 0..64 {
+            w.ring.push((0, [-1.0; CH])).unwrap();
+        }
+        // Pause the callback just after it reads the producer's tail.
+        let snapshot = out.ring.slots();
+        for _ in 0..48 {
+            w.ring.push((0, [-1.0; CH])).unwrap();
+        }
+        w.reset();
+        assert_eq!(out.current_frames(snapshot), 0);
+        for i in 0..192 {
+            w.ring.push((1, [i as f32; CH])).unwrap();
+        }
+        let mut data = [0.0; 64 * CH];
+        out.drain(&mut data, CH);
+        for (i, frame) in data.chunks_exact(CH).enumerate() {
+            assert_eq!(frame, [i as f32; CH]);
         }
     }
 
@@ -983,6 +1070,58 @@ mod tests {
             }
             assert_eq!(w.overflow, 1);
             assert_eq!(w.generation, 1);
+        }
+    }
+
+    // A real outage drains the callback. Synthesizing the same silence a
+    // second time delays the return and can overflow the ring repeatedly.
+    #[test]
+    fn drained_device_recovers_both_ports_without_a_second_gap() {
+        for quantum in [64, 128, 512] {
+            for (gap, last_half) in [
+                (25, None),
+                (40, None),
+                (90, None),
+                (40, Some(0)),
+                (40, Some(1)),
+            ] {
+                let (mut w, mut out) = pair(RATE, "5");
+                let mut audio = vec![0.0; CH * quantum];
+                let mut due = 0;
+                let resume = 200 + gap;
+                for n in 0..resume + 300 {
+                    if !(200..resume).contains(&n) {
+                        for f in 0..2 {
+                            if n == 199 && last_half == Some(f) {
+                                continue;
+                            }
+                            net::test_packet(&mut w.timeline, f, n);
+                            w.pump_with(u64::from(n) * 1000, |_, _, _| Ok(())).unwrap();
+                        }
+                    }
+                    due += MS;
+                    if due < quantum {
+                        continue;
+                    }
+                    due -= quantum;
+                    out.drain_at(&mut audio, CH, u64::from(n) * 1000);
+                    // Allow the normal reserve, filter and one full callback.
+                    if n >= resume + 7 + quantum.div_ceil(MS) as u32 {
+                        for frame in audio.chunks_exact(CH) {
+                            for (i, x) in frame.iter().enumerate() {
+                                assert!(
+                                    (x - (i + 1) as f32 / 128.0).abs() < 0.0001,
+                                    "{gap} ms gap, {quantum} frames, tick {n}, channel {i}"
+                                );
+                            }
+                        }
+                    }
+                }
+                assert_eq!(w.stats.under.load(Ordering::Relaxed), 1);
+                let lost = 2 * gap + u32::from(last_half.is_some());
+                assert_eq!(w.timeline.missing, u64::from(lost) * MS as u64);
+                assert_eq!((w.overflow, w.catchup_ms, w.timeline.late), (0, 0, 0));
+            }
         }
     }
 

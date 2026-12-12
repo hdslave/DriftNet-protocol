@@ -76,8 +76,10 @@ address as the destination to keep the stream off unrelated interfaces.
 
 3. In a DriftOS build that includes the sender, set `spante=<Mac Ethernet IPv4>`
    and optionally `spante_interface=eth0` in the launch configuration. Replace
-   the placeholder with the actual address. The sender defaults to off. The
-   same options work as command-line arguments prefixed with `--`. Use the
+   the placeholder with the actual address. The SP-16 defaults to Auto
+   discovery. An explicit destination overrides the Utility setting and
+   sends directly without an Auto selection. The same options work as
+   command-line arguments prefixed with `--`. Use the
    normal sampler engine. The standalone diagnostic test tone bypasses it.
 
 4. Play all tracks, exercise track mutes, change screens and watch the

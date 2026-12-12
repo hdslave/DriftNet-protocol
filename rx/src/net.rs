@@ -333,6 +333,22 @@ impl Timeline {
         }
     }
 
+    // Live playout only, once the device has already run out of audio.
+    // Keep any surviving half and every later sample on the original grid.
+    pub fn skip_drained_gap(&mut self) -> bool {
+        if !self.split || !self.played {
+            return false;
+        }
+        let count = self.frames.iter().take_while(|s| s.mask == 0).count() / MS * MS;
+        if count == 0 {
+            return false;
+        }
+        self.frames.drain(..count);
+        self.cursor = self.cursor.map(|c| c.wrapping_add(count as u32));
+        self.missing += 2 * count as u64;
+        true
+    }
+
     // A listener joining between staggered sends can see only the trailing
     // half of a timestamp. Wait out reordering first. Never trim a marked
     // stream start, a later gap, or a file capture.

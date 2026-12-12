@@ -100,17 +100,23 @@ import AppKit
         // End the measurement while the source is still running. A stopped
         // transmitter intentionally drains the last partial device buffer.
         let start = ProcessInfo.processInfo.systemUptime
-        var step = 0, surviving = 0
+        let stall = CommandLine.arguments.contains("--stall-ui")
+        // A 4.5 s UI hold consumes half the 9 s outage. Observe at the
+        // meter's 50 ms cadence in the combined trial so we can still
+        // check 60 surviving snapshots outside the hold.
+        let stepsPerSecond = gap && stall ? 20 : 10
+        var step = 0, surviving = 0, lastSurvivingPacket = 0
         while ProcessInfo.processInfo.systemUptime - start < 15.1 {
             step += 1
-            try await Task.sleep(nanoseconds: 100_000_000)
-            if gap && b.missingPort == 5006 && b.receiving &&
+            try await Task.sleep(nanoseconds: UInt64(1_000_000_000 / stepsPerSecond))
+            if gap && b.missingPort == 5006 && b.receiving && b.meter.left > lastSurvivingPacket &&
                 b.meter.peaks.prefix(8).allSatisfy({ $0 > 0.79 }) &&
                 b.meter.peaks.suffix(8).allSatisfy({ $0 == 0 }) {
                 surviving += 1
+                lastSurvivingPacket = b.meter.left
             }
             maxPeaks = zip(maxPeaks, b.meter.peaks).map(max)
-            if step == 50 && CommandLine.arguments.contains("--stall-ui") {
+            if step == 5 * stepsPerSecond && stall {
                 while sender.read() != nil {}
                 holdUI()
                 var count = 0
@@ -120,7 +126,7 @@ import AppKit
                 precondition(count >= 4)
                 print("PASS — UI held for 4.5 seconds with", count, "renewals")
             }
-            if step == 30 && b.receiving {
+            if step == 3 * stepsPerSecond && b.receiving {
                 let view = NSHostingView(rootView: Content(bridge: b).environment(\.colorScheme, .dark))
                 renderedView = view
                 view.appearance = NSAppearance(named: .darkAqua)
@@ -155,7 +161,7 @@ import AppKit
         while let (text, _, _) = sender.read() {
             if text == "SPANTE1 PLAY " + keyText { renewals += 1 }
         }
-        precondition(renewals >= (CommandLine.arguments.contains("--stall-ui") ? 3 : 10))
+        precondition(renewals >= (stall ? 3 : 10))
         b.stop()
         try await awaitPacket("SPANTE1 STOP " + keyText)
         print("PASS — renewals", renewals, "and explicit disconnect")
