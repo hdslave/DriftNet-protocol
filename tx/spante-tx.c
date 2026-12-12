@@ -1,0 +1,166 @@
+// spante-tx: 16ch test-tone sender for the Spante v0 protocol.
+// Sends RTP+L24 multicast, paced in real time, and writes the transmitted
+// int32LE frames to a reference file for the bit-exact proof gate.
+// MIT OR Apache-2.0. See LICENSE-MIT, LICENSE-APACHE.
+#include <arpa/inet.h>
+#include <errno.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define CH 16
+#define RATE 48000
+
+static uint64_t now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
+static void sleep_until(uint64_t deadline) {
+  uint64_t n = now_ns();
+  if (n >= deadline)
+    return;
+  struct timespec ts;
+  uint64_t d = deadline - n;
+  ts.tv_sec = (time_t)(d / 1000000000u);
+  ts.tv_nsec = (long)(d % 1000000000u);
+  nanosleep(&ts, NULL);
+}
+
+int main(int argc, char **argv) {
+  const char *group = "239.16.0.16";
+  const char *refpath = NULL;
+  int port = 16160, secs = 20, fpp = 24, ttl = 1, opt;
+  while ((opt = getopt(argc, argv, "g:p:d:f:t:r:")) != -1) {
+    switch (opt) {
+    case 'g':
+      group = optarg;
+      break;
+    case 'p':
+      port = atoi(optarg);
+      break;
+    case 'd':
+      secs = atoi(optarg);
+      break;
+    case 'f':
+      fpp = atoi(optarg);
+      break;
+    case 't':
+      ttl = atoi(optarg);
+      break;
+    case 'r':
+      refpath = optarg;
+      break;
+    default:
+      fprintf(stderr, "usage: spante-tx [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
+      return 1;
+    }
+  }
+
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) {
+    perror("socket");
+    return 1;
+  }
+  unsigned char ttlb = (unsigned char)ttl;
+  if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttlb, sizeof(ttlb)) < 0) {
+    perror("IP_MULTICAST_TTL");
+    return 1;
+  }
+  struct sockaddr_in dst;
+  memset(&dst, 0, sizeof(dst));
+  dst.sin_family = AF_INET;
+  dst.sin_port = htons((uint16_t)port);
+  if (inet_pton(AF_INET, group, &dst.sin_addr) != 1) {
+    fprintf(stderr, "bad group %s\n", group);
+    return 1;
+  }
+
+  FILE *ref = NULL;
+  if (refpath) {
+    ref = fopen(refpath, "wb");
+    if (!ref) {
+      perror("fopen ref");
+      return 1;
+    }
+  }
+
+  uint8_t pkt[12 + 256 * CH * 3];
+  if ((size_t)fpp * CH * 3 + 12 > sizeof(pkt)) {
+    fprintf(stderr, "frames/pkt too large\n");
+    return 1;
+  }
+  uint16_t seq = 0;
+  uint32_t ssrc = (uint32_t)rand() ^ (uint32_t)getpid() ^ (uint32_t)now_ns();
+  double phase[CH] = {0};
+  double step[CH];
+  for (int c = 0; c < CH; c++)
+    step[c] = 2.0 * M_PI * (200 + c * 50) / RATE;
+
+  uint64_t interval = (uint64_t)fpp * 1000000000u / RATE;
+  uint64_t t0 = now_ns();
+  long total_frames = (long)secs * RATE;
+  long sent_frames = 0, late = 0, npkt = 0;
+  while (sent_frames < total_frames) {
+    int n = fpp;
+    if (sent_frames + n > total_frames)
+      n = (int)(total_frames - sent_frames);
+    /* header */
+    pkt[0] = 0x80;
+    pkt[1] = (npkt == 0 ? 0x80 : 0x00) | 96;
+    pkt[2] = (uint8_t)(seq >> 8);
+    pkt[3] = (uint8_t)seq;
+    uint32_t ts = (uint32_t)sent_frames;
+    pkt[4] = (uint8_t)(ts >> 24);
+    pkt[5] = (uint8_t)(ts >> 16);
+    pkt[6] = (uint8_t)(ts >> 8);
+    pkt[7] = (uint8_t)ts;
+    pkt[8] = (uint8_t)(ssrc >> 24);
+    pkt[9] = (uint8_t)(ssrc >> 16);
+    pkt[10] = (uint8_t)(ssrc >> 8);
+    pkt[11] = (uint8_t)ssrc;
+    /* payload + ref */
+    int32_t frame[CH];
+    size_t o = 12;
+    for (int i = 0; i < n; i++) {
+      for (int c = 0; c < CH; c++) {
+        phase[c] += step[c];
+        int32_t s = (int32_t)(sin(phase[c]) * 0.8 * 2147483647.0) & ~0xFF;
+        frame[c] = s;
+        pkt[o++] = (uint8_t)((uint32_t)s >> 24);
+        pkt[o++] = (uint8_t)((uint32_t)s >> 16);
+        pkt[o++] = (uint8_t)((uint32_t)s >> 8);
+      }
+      if (ref && fwrite(frame, sizeof(frame), 1, ref) != 1) {
+        perror("fwrite ref");
+        return 1;
+      }
+    }
+    sleep_until(t0 + (uint64_t)npkt * interval);
+    if (now_ns() > t0 + (uint64_t)npkt * interval + interval)
+      late++;
+    ssize_t w = sendto(fd, pkt, o, 0, (struct sockaddr *)&dst, sizeof(dst));
+    if (w < 0) {
+      perror("sendto");
+      return 1;
+    }
+    seq++;
+    npkt++;
+    sent_frames += n;
+  }
+  if (ref)
+    fclose(ref);
+  fprintf(stderr, "tx: %ld packets, %ld frames, %ld late\n", npkt, sent_frames, late);
+  return 0;
+}

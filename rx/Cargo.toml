@@ -1,0 +1,9 @@
+[package]
+name = "spante-rx"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Spante v0 receiver: multicast RTP+L24 to raw file (proof sink; live sink later)"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }

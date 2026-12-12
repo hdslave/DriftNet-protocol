@@ -10,7 +10,7 @@ capture, and per-track metering on Mac and Windows.
 | Milestone | State |
 |---|---|
 | 0. Protocol v0 spec | done — [docs/protocol-v0.md](docs/protocol-v0.md) |
-| 1. Container proof (C sender → Rust file receiver, bit-exact gate) | next |
+| 1. Container proof (C sender → Rust file receiver, bit-exact gate) | done 2026-12-12 — PASS, 46,080,000 bytes identical |
 | 2. Mac CLI receiver with live output | after 1 |
 | 3. Windows receiver (same codebase: `cpal` + `rubato`) | after 2 |
 | 4. UI + per-track meters | after 3 |
