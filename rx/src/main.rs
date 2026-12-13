@@ -73,16 +73,35 @@ struct Args {
     multichannel: bool,
 }
 
+const BYTES_PER_FRAME: usize = net::CH * size_of::<i32>();
+
+fn write_capture(
+    out: &mut impl Write,
+    timeline: &mut net::Timeline,
+    pcm: &mut [u8; net::MS * BYTES_PER_FRAME],
+) -> io::Result<()> {
+    let mut encode = |index: usize, frame: &net::Frame| {
+        let start = index * BYTES_PER_FRAME;
+        let dest = &mut pcm[start..start + BYTES_PER_FRAME];
+        for (slot, &sample) in dest.chunks_exact_mut(size_of::<i32>()).zip(frame) {
+            slot.copy_from_slice(&((sample * 2147483648.0) as i32).to_le_bytes());
+        }
+    };
+    let frames = if timeline.split() && timeline.depth() >= net::MS {
+        timeline.pop_ms(encode);
+        net::MS
+    } else {
+        encode(0, &timeline.pop());
+        1
+    };
+    out.write_all(&pcm[..frames * BYTES_PER_FRAME])
+}
+
 fn run_file(args: &Args, path: &str) -> io::Result<()> {
     let mut rx = net::listen(args)?;
     let mut out = BufWriter::with_capacity(128 * 1024, File::create(path)?);
     let mut timeline = net::Timeline::new(args.split);
-    let mut write = |frame: net::Frame| -> io::Result<()> {
-        for x in frame {
-            out.write_all(&((x * 2147483648.0) as i32).to_le_bytes())?;
-        }
-        Ok(())
-    };
+    let mut pcm = [0; net::MS * BYTES_PER_FRAME];
     net::ready()?;
     let deadline = Instant::now() + Duration::from_secs(args.seconds.unwrap_or(25));
     while Instant::now() < deadline {
@@ -92,9 +111,7 @@ fn run_file(args: &Args, path: &str) -> io::Result<()> {
         while timeline.depth() > net::MS * args.latency_ms as usize
             || args.split && timeline.complete(net::MS)
         {
-            for _ in 0..if args.split { net::MS } else { 1 } {
-                write(timeline.pop())?;
-            }
+            write_capture(&mut out, &mut timeline, &mut pcm)?;
         }
     }
     // A timed stop can land between the two sends for one timestamp.
@@ -102,7 +119,7 @@ fn run_file(args: &Args, path: &str) -> io::Result<()> {
         rx.recover(&mut timeline, 1_000)?;
     }
     while timeline.depth() > 0 {
-        write(timeline.pop())?;
+        write_capture(&mut out, &mut timeline, &mut pcm)?;
     }
     out.flush()?;
     timeline.report();

@@ -65,6 +65,7 @@ pub fn interactive() {
 pub struct Receiver {
     sockets: Vec<UdpSocket>,
     source: Option<Ipv4Addr>,
+    capture: bool,
     next: usize,
     buf: Vec<u8>,
 }
@@ -182,15 +183,22 @@ impl Receiver {
             Err(e) => return Err(e.into()),
             _ => (),
         }
-        let first = if n == 1 || !fds[self.next].revents().is_empty() {
-            self.next
+        // During capture a late half may already be queued alongside a
+        // new stream marker. Give that half a chance to complete its pair.
+        let preferred = if self.capture {
+            timeline.missing_half().unwrap_or(self.next)
         } else {
-            1 - self.next
+            self.next
+        };
+        let first = if n == 1 || !fds[preferred].revents().is_empty() {
+            preferred
+        } else {
+            1 - preferred
         };
         if !self.read_port(first, timeline)? || n == 1 {
             return Ok(());
         }
-        drain_available(timeline, |q| {
+        drain_available(timeline, self.capture, |q| {
             let preferred = self.next;
             Ok(self.read_port(preferred, q)? || self.read_port(1 - preferred, q)?)
         })
@@ -201,10 +209,14 @@ impl Receiver {
 // complete pair does not mean the remaining halves are missing.
 fn drain_available(
     timeline: &mut Timeline,
+    capture: bool,
     mut read: impl FnMut(&mut Timeline) -> io::Result<bool>,
 ) -> io::Result<()> {
     for _ in 1..32 {
-        if timeline.depth() == MS && timeline.complete(MS) || !read(timeline)? {
+        // Give file capture a chance to write complete pairs before a
+        // later packet in the same burst can reset the receive timeline.
+        let ready = (capture || timeline.depth() == MS) && timeline.complete(MS);
+        if ready || !read(timeline)? {
             break;
         }
     }
@@ -234,6 +246,7 @@ pub fn listen(args: &Args) -> io::Result<Receiver> {
     Ok(Receiver {
         sockets,
         source: args.source,
+        capture: args.output.is_some(),
         next: 0,
         buf: vec![0; 65536],
     })
@@ -852,7 +865,7 @@ mod tests {
         }
         test_packet(&mut q, 1, 0);
         let mut available = 1..10;
-        drain_available(&mut q, |q| {
+        drain_available(&mut q, false, |q| {
             if let Some(n) = available.next() {
                 test_packet(q, 1, n);
                 Ok(true)
@@ -866,10 +879,31 @@ mod tests {
     }
 
     #[test]
+    fn capture_writes_a_complete_pair_before_reading_past_it_in_a_burst() {
+        let mut q = Timeline::new(true);
+        test_packet(&mut q, 0, 0);
+        test_packet(&mut q, 1, 0);
+        test_packet(&mut q, 0, 1);
+        assert_eq!(q.depth(), 2 * MS);
+        drain_available(&mut q, true, |_| {
+            panic!("read before the writer could consume the pair")
+        })
+        .unwrap();
+        q.pop_ms(|_, _| {});
+        drain_available(&mut q, true, |q| {
+            test_packet(q, 1, 1);
+            Ok(true)
+        })
+        .unwrap();
+        assert!(q.complete(MS));
+        assert_eq!(q.packets, [2, 2]);
+    }
+
+    #[test]
     fn a_busy_port_has_a_bounded_drain() {
         let mut q = Timeline::new(true);
         test_packet(&mut q, 0, 0);
-        drain_available(&mut q, |q| {
+        drain_available(&mut q, false, |q| {
             test_packet(q, 0, q.packets[0] as u32);
             Ok(true)
         })
@@ -888,6 +922,7 @@ mod tests {
                 })
                 .collect(),
             source: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            capture: false,
             next: 0,
             buf: vec![0; 65536],
         };
@@ -896,22 +931,27 @@ mod tests {
         let mut packet = [0u8; 12 + MS * 8 * 3];
         packet[0] = 128;
         packet[1] = 96;
-        for _ in 0..2 {
-            for socket in &rx.sockets {
-                tx.send_to(&packet, socket.local_addr().unwrap()).unwrap();
-            }
+        for flow in 0..2 {
+            let socket = &rx.sockets[flow];
+            tx.send_to(&packet, socket.local_addr().unwrap()).unwrap();
+            let mut event = [PollFd::new(socket, PollFlags::IN)];
+            assert_eq!(
+                poll(
+                    &mut event,
+                    Some(&Timespec {
+                        tv_sec: 1,
+                        tv_nsec: 0
+                    })
+                )
+                .unwrap(),
+                1
+            );
+            // A rejected datagram must still tell the bounded drain to
+            // continue. Poll readiness instead of assuming UDP was queued.
+            assert!(rx.read_port(flow, &mut q).unwrap());
         }
-        rx.receive(&mut q).unwrap();
         assert_eq!(q.packets, [0, 0]);
         assert_eq!(q.depth(), 0);
-        // The first rejected datagram must not stop the bounded drain and
-        // leave later packets waiting for another playout tick.
-        for socket in &rx.sockets {
-            assert_eq!(
-                socket.recv_from(&mut packet).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
-        }
     }
 
     #[test]
@@ -926,6 +966,7 @@ mod tests {
         let mut rx = Receiver {
             sockets,
             source: Some(Ipv4Addr::LOCALHOST),
+            capture: false,
             next: 0,
             buf: vec![0; 65536],
         };

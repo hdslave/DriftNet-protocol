@@ -91,8 +91,12 @@ the queue just before each 1 ms push, targeting the requested reserve
 after a callback. At startup the first available frames can occupy the end
 of a device callback. The prefix is silent, the first sample is retained
 and the requested reserve stays queued. File capture commits complete
-pairs immediately. Capture reports a failure if packets were late,
-a gap needed silence or the stream reset. The partial file is retained.
+pairs as a single block. During a receive burst it checks first for a
+queued packet that completes the oldest pair, then writes any complete
+pairs at the front of the timeline before reading more. This preserves
+those frames if a later packet restarts the stream. Capture reports a
+failure if packets were late, a gap needed silence or the stream reset.
+The partial file is retained.
 A missing half becomes silence on only those eight tracks when its reorder
 window expires. After three consecutive losses on the same port, the receiver
 keeps one packet for the staggered return. A complete pair restores normal
