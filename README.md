@@ -8,7 +8,7 @@ used by DriftNet, a test sender and tools to check timing and channel order.
 ## Record on a Mac
 
 [Download DriftNet for Mac](https://github.com/hdslave/DriftNet/releases/latest).
-One installer includes the app and the **SPante 16** CoreAudio device.
+One installer includes the app and the **DriftNet SP-16** CoreAudio device.
 The [setup guide](https://github.com/hdslave/DriftNet/blob/main/mac/README.md)
 covers installation, Auto discovery and assigning 16 mono inputs in a DAW.
 
@@ -37,13 +37,15 @@ address as the destination to keep the stream off unrelated interfaces.
    rx/target/release/spante-rx --split --group 0.0.0.0 --live --silent --latency-ms 5
    ```
 
-3. In a DriftOS build that includes the sender, set `spante=<Mac Ethernet IPv4>`
-   and optionally `spante_interface=eth0` in the launch configuration. Replace
+3. In a DriftOS build that includes the sender, set `driftnet=<Mac Ethernet IPv4>`
+   and optionally `driftnet_interface=eth0` in the launch configuration. Replace
    the placeholder with the actual address. The SP-16 defaults to Auto
    discovery. An explicit destination overrides the Utility setting and
    sends directly without an Auto selection. The same options work as
    command-line arguments prefixed with `--`. Use the
    normal sampler engine. The standalone diagnostic test tone bypasses it.
+   Earlier DriftOS builds call these options `spante` and
+   `spante_interface`. Newer builds still accept the old names.
 
 4. Play all tracks, exercise track mutes, change screens and watch the
    counters. Use Ctrl-C to stop. See the [measurement guide](docs/link.md)
@@ -76,8 +78,8 @@ stereo pair gets the mono average. Extra outputs are silent.
   rx/target/release/spante-rx --split --group 0.0.0.0 --seconds 60 -o tracks.raw
   ```
 
-For multicast, use `spante=239.16.0.16`. On the SP-16 this selects `eth0`
-unless you set `spante_interface`. On the Mac replace `--group 0.0.0.0` with
+For multicast, use `driftnet=239.16.0.16`. On the SP-16 this selects `eth0`
+unless you set `driftnet_interface`. On the Mac replace `--group 0.0.0.0` with
 `--group 239.16.0.16 --interface <Mac Ethernet IPv4>`. Permit UDP ports
 5004 and 5006 on that interface. Both streams use the same destination.
 
@@ -89,7 +91,7 @@ packet. Both have the same RTP timestamps. For session descriptions, run
 Without clock arguments this makes no PTP claim.
 
 For an external PTPv2 setup only, the sender's system UTC clock must already
-be disciplined by that grandmaster. Set DriftOS `spante_tai_offset` to the
+be disciplined by that grandmaster. Set DriftOS `driftnet_tai_offset` to the
 actual TAI minus UTC offset in seconds and generate the two SDP files with
 `--grandmaster <eight-octet-hyphenated-ID> --domain <number>`. This aligns
 the 48 kHz RTP grid to TAI with zero media-clock offset. The sender does not
