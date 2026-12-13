@@ -7,11 +7,10 @@ used by DriftNet, a test sender and tools to check timing and channel order.
 
 ## Record on a Mac
 
-Use [DriftNet](https://github.com/hdslave/DriftNet) for the Mac app, installer
-and **SPante 16** CoreAudio device. Its [setup guide](https://github.com/hdslave/DriftNet/blob/main/mac/README.md)
-explains installation, Auto discovery and assigning 16 mono inputs in a DAW.
-The [older Mac releases](https://github.com/hdslave/SPante/releases) through
-0.3.3 are still available here under the name Spante.
+[Download DriftNet for Mac](https://github.com/hdslave/DriftNet/releases/latest).
+One installer includes the app and the **SPante 16** CoreAudio device.
+The [setup guide](https://github.com/hdslave/DriftNet/blob/main/mac/README.md)
+covers installation, Auto discovery and assigning 16 mono inputs in a DAW.
 
 The direct link uses two synchronized RTP/L24 streams at 48 kHz and needs
 no clock server. [External synchronization](#clock-and-session-descriptions)
