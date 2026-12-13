@@ -2,7 +2,7 @@
 
 [DriftOS](https://github.com/hdslave/DriftOS) sends SPante audio from the SP-16.
 [DriftNet](https://github.com/hdslave/DriftNet) receives the two streams on
-the Mac and routes the tracks to the SPante 16 device.
+the Mac and routes the tracks to the DriftNet SP-16 device.
 
 ## Automatic selection
 
