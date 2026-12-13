@@ -1,6 +1,6 @@
 # SPante
 
-SPante sends the 16 post-fader tracks of a TORAIZ SP-16 running
+SPante sends 16 post-fader tracks and three optional stereo buses from a TORAIZ SP-16 running
 [DriftOS](https://github.com/hdslave/DriftOS) over wired Ethernet.
 This repository contains the [protocol](docs/link.md), the Rust receiver
 used by DriftNet, a test sender and tools to check timing and channel order.
@@ -10,9 +10,9 @@ used by DriftNet, a test sender and tools to check timing and channel order.
 [Download DriftNet for Mac](https://github.com/hdslave/DriftNet/releases/latest).
 One installer includes the app and the **DriftNet SP-16** CoreAudio device.
 The [setup guide](https://github.com/hdslave/DriftNet/blob/main/mac/README.md)
-covers installation, Auto discovery and assigning 16 mono inputs in a DAW.
+covers installation, Auto discovery and DAW input assignments.
 
-The direct link uses two synchronized RTP/L24 streams at 48 kHz and needs
+The direct link uses two track streams and an optional bus stream at 48 kHz. It needs
 no clock server. [External synchronization](#clock-and-session-descriptions)
 is optional. Physical SP-16 latency and AES67 interoperability still need
 validation. Use a trusted wired LAN. The streams are unencrypted.
@@ -57,6 +57,23 @@ The wire carries post-fader mono tracks in numerical order. Stereo sources
 are folded down using (L + R) / 2. This feed excludes master processing, send
 returns and the physical output level. The track mute and global mute apply.
 
+### Optional stereo buses
+
+The two original track flows keep their channel numbers. With compatible
+DriftOS and DriftNet builds, Auto can also deliver these stereo pairs.
+
+| Inputs | Signal |
+| --- | --- |
+| 17–18 | Master, post DSI by default. Choose **Network Master → Pre DSI** in DriftOS for the signal entering the master insert. |
+| 19–20 | Send FX return after processing and return level |
+| 21–22 | Headphone mix including cue and preview |
+
+For manual IP or multicast, set **Utility → Audio → Network Audio → Stereo Buses**
+to **On** in DriftOS. Add `--buses` to the receiver's `--split` command.
+Use `--live --multichannel` with 22 outputs, or `--live --preview --bus master`
+with a stereo device. Use `fx` or `phones` in place of `master` to listen to
+the other pairs. Capture with `--buses` writes 22 interleaved channels.
+
 ## Routing
 
 With the split live receiver, add `--latency-ms 4 --max-latency-ms 8` to
@@ -72,7 +89,7 @@ stereo pair gets the mono average. Extra outputs are silent.
 - On a two-channel device, `--preview` mixes the tracks at one quarter of
   their summed level and rounds off peaks above 0.75. Start with low volume.
 - Use `--track 7` to monitor track 7 on both sides.
-- Use `--multichannel` to require 16 separate outputs. A DAW needs a multichannel
+- Use `--multichannel` to require 16 separate outputs, or 22 with `--buses`. A DAW needs a multichannel
   loopback device or an interface with internal routing. This CLI does not
   install a virtual audio driver.
 - Capture the network samples before resampling with the following command.
@@ -86,18 +103,19 @@ stereo pair gets the mono average. Extra outputs are silent.
 For multicast, use `driftnet=239.16.0.16`. On the SP-16 this selects `eth0`
 unless you set `driftnet_interface`. On the Mac replace `--group 0.0.0.0` with
 `--group 239.16.0.16 --interface <Mac Ethernet IPv4>`. Permit UDP ports
-5004 and 5006 on that interface. Both streams use the same destination.
+5004 and 5006, plus 5008 for the buses. All streams use the same destination.
 
 ## Clock and session descriptions
 
-Each flow carries eight channels at 48 kHz and 24 bits, with 48 frames per
-packet. Both have the same RTP timestamps. For session descriptions, run
+The track flows carry eight channels each and the optional bus flow carries
+six. All use 24-bit samples at 48 kHz, 48 frames per packet and matching
+RTP timestamps. For session descriptions, run
 `python3 tools/sdp.py --source <sender IPv4> --destination <destination IPv4> --out out/sdp`.
-Without clock arguments this makes no PTP claim.
+Append `--buses` for the third SDP file. Without clock arguments this makes no PTP claim.
 
 For an external PTPv2 setup only, the sender's system UTC clock must already
 be disciplined by that grandmaster. Set DriftOS `driftnet_tai_offset` to the
-actual TAI minus UTC offset in seconds and generate the two SDP files with
+actual TAI minus UTC offset in seconds and generate the SDP files with
 `--grandmaster <eight-octet-hyphenated-ID> --domain <number>`. This aligns
 the 48 kHz RTP grid to TAI with zero media-clock offset. The sender does not
 provide a PTP daemon, verify lock or discover the grandmaster. The Mac receiver

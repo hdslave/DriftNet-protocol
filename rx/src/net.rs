@@ -7,6 +7,9 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::time::{Duration, Instant};
 
 pub const CH: usize = 16;
+pub const BUS_CH: usize = 6;
+pub const FULL: usize = CH + BUS_CH;
+pub type BusFrames = [[f32; BUS_CH]; MS];
 pub const RATE: u32 = 48000;
 pub const MS: usize = 48;
 pub type Frame = [f32; CH];
@@ -106,11 +109,15 @@ impl Receiver {
         use rustix::event::{fd_set_insert, fd_set_num_elements, select, FdSetElement};
         use std::os::fd::AsRawFd;
 
-        let [lower, upper] = self.sockets.as_slice() else {
+        let [lower, upper, ..] = self.sockets.as_slice() else {
             return Ok(());
         };
-        let fds = [lower.as_raw_fd(), upper.as_raw_fd()];
-        let bound = fds[0].max(fds[1]) + 1;
+        let fds = [
+            lower.as_raw_fd(),
+            upper.as_raw_fd(),
+            self.sockets.get(2).map_or(-1, AsRawFd::as_raw_fd),
+        ];
+        let bound = fds[0].max(fds[1]).max(fds[2]) + 1;
         let mut set = [FdSetElement::default(); 32];
         if fd_set_num_elements(1, bound) > set.len() {
             return Ok(());
@@ -119,7 +126,11 @@ impl Receiver {
         let session = timeline.restarts;
         for _ in 0..8 {
             let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() || timeline.restarts != session || timeline.complete(MS) {
+            let complete = timeline.complete(MS);
+            if left.is_zero()
+                || timeline.restarts != session
+                || (complete && !timeline.wait_for_bus())
+            {
                 break;
             }
             let timeout = Timespec {
@@ -127,9 +138,13 @@ impl Receiver {
                 tv_nsec: left.subsec_nanos().into(),
             };
             set.fill(FdSetElement::default());
-            let missing = timeline.missing_half();
+            let missing = if complete {
+                Some(2)
+            } else {
+                timeline.missing_half()
+            };
             for (flow, &fd) in fds.iter().enumerate() {
-                if missing.is_none_or(|needed| needed == flow) {
+                if fd >= 0 && missing.map_or(flow < 2, |needed| needed == flow) {
                     fd_set_insert(&mut set, fd);
                 }
             }
@@ -153,10 +168,12 @@ impl Receiver {
 
     #[cfg(not(unix))]
     pub fn recover(&mut self, timeline: &mut Timeline, _us: u64) -> io::Result<()> {
-        if self.sockets.len() != 2 {
+        if self.sockets.len() < 2 {
             return Ok(());
         }
-        if let Some(flow) = timeline.missing_half() {
+        if timeline.complete(MS) && timeline.wait_for_bus() {
+            self.read_port(2, timeline)?;
+        } else if let Some(flow) = timeline.missing_half() {
             self.read_port(flow, timeline)?;
         } else {
             self.read_port(0, timeline)?;
@@ -172,6 +189,7 @@ impl Receiver {
         let n = self.sockets.len();
         let mut fds = [
             PollFd::new(&self.sockets[0], PollFlags::IN),
+            PollFd::new(&self.sockets[1.min(n - 1)], PollFlags::IN),
             PollFd::new(&self.sockets[n - 1], PollFlags::IN),
         ];
         let timeout = Timespec {
@@ -190,17 +208,23 @@ impl Receiver {
         } else {
             self.next
         };
-        let first = if n == 1 || !fds[preferred].revents().is_empty() {
-            preferred
-        } else {
-            1 - preferred
+        let Some(first) = (0..n)
+            .map(|i| (preferred + i) % n)
+            .find(|&i| !fds[i].revents().is_empty())
+        else {
+            return Ok(());
         };
         if !self.read_port(first, timeline)? || n == 1 {
             return Ok(());
         }
         drain_available(timeline, self.capture, |q| {
             let preferred = self.next;
-            Ok(self.read_port(preferred, q)? || self.read_port(1 - preferred, q)?)
+            for i in 0..n {
+                if self.read_port((preferred + i) % n, q)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
     }
 }
@@ -215,7 +239,8 @@ fn drain_available(
     for _ in 1..32 {
         // Give file capture a chance to write complete pairs before a
         // later packet in the same burst can reset the receive timeline.
-        let ready = (capture || timeline.depth() == MS) && timeline.complete(MS);
+        let ready =
+            (capture || timeline.depth() == MS) && timeline.complete(MS) && !timeline.needs_bus();
         if ready || !read(timeline)? {
             break;
         }
@@ -226,9 +251,23 @@ fn drain_available(
 pub fn listen(args: &Args) -> io::Result<Receiver> {
     interactive();
     let port = args.port.unwrap_or(if args.split { 5004 } else { 16160 });
+    let bus_port = if args.buses {
+        Some(port.checked_add(4).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "first port must be at most 65531 with --buses",
+            )
+        })?)
+    } else {
+        None
+    };
     let mut sockets = vec![open_socket(args, port)?];
     if args.split {
         sockets.push(open_socket(args, port + 2)?);
+    }
+    if let Some(bus_port) = bus_port {
+        sockets.push(open_socket(args, bus_port)?);
+        eprintln!("stereo buses on UDP {bus_port}");
     }
     for socket in &sockets {
         socket.set_nonblocking(true)?;
@@ -372,7 +411,54 @@ struct Slot {
     mask: u8,
 }
 
+// Bus datagrams can precede either track port. Keep them off the track
+// timeline so a lost bus, delayed source or unrelated clock cannot advance
+// the tracks or trigger a restart. 128 ticks cover the full reorder window.
+struct BusPacket {
+    seq: u16,
+    timestamp: u32,
+    ssrc: u32,
+    frames: BusFrames,
+}
+
+struct Buses {
+    slots: Box<[Option<BusPacket>]>,
+    received: u64,
+    missing: u64,
+    consecutive_gaps: u8,
+}
+
+impl Buses {
+    fn insert(&mut self, bytes: &[u8]) {
+        let seq = u16::from_be_bytes(bytes[2..4].try_into().unwrap());
+        let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+        let ssrc = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+        let slot = &mut self.slots[usize::from(seq) % 128];
+        if slot
+            .as_ref()
+            .is_some_and(|p| p.seq == seq && p.timestamp == timestamp && p.ssrc == ssrc)
+        {
+            return;
+        }
+        let mut frames = [[0.0; BUS_CH]; MS];
+        for (out, raw) in frames.iter_mut().flatten().zip(bytes[12..].chunks_exact(3)) {
+            *out = l24(raw);
+        }
+        *slot = Some(BusPacket {
+            seq,
+            timestamp,
+            ssrc,
+            frames,
+        });
+    }
+}
+
+fn l24(s: &[u8]) -> f32 {
+    i32::from_be_bytes([s[0], s[1], s[2], 0]) as f32 / 2147483648.0
+}
+
 pub struct Timeline {
+    buses: Option<Buses>,
     split: bool,
     sources: [Source; 2],
     retired: [Option<(u32, Instant)>; 2],
@@ -395,6 +481,7 @@ impl Timeline {
     pub fn new(split: bool) -> Self {
         Self {
             split,
+            buses: None,
             sources: Default::default(),
             retired: [None; 2],
             restart_probe: RestartProbe::default(),
@@ -415,6 +502,63 @@ impl Timeline {
                 max: 0,
             },
         }
+    }
+
+    pub fn from_args(args: &Args) -> Self {
+        let mut timeline = Self::new(args.split);
+        if args.buses {
+            timeline.buses = Some(Buses {
+                slots: (0..128).map(|_| None).collect(),
+                received: 0,
+                missing: 0,
+                consecutive_gaps: 0,
+            });
+        }
+        timeline
+    }
+
+    // Match all three RTP fields, including across sequence and timestamp wrap.
+    // The upper stream can anchor the buses during a lower-port outage.
+    fn bus_slot_at(&self, ts: u32) -> Option<usize> {
+        let buses = self.buses.as_ref()?;
+        let source = if self.sources[0].last.is_some() { 0 } else { 1 };
+        let (seq, stamp, _) = self.sources[source].last?;
+        let ticks = (ts.wrapping_sub(stamp) as i32) / MS as i32;
+        let expected = seq.wrapping_add(ticks as u16);
+        let index = usize::from(expected) % buses.slots.len();
+        let packet = buses.slots[index].as_ref()?;
+        let tag = if source == 0 { 0x40000000 } else { 0xc0000000 };
+        (packet.seq == expected
+            && packet.timestamp == ts
+            && packet.ssrc == self.sources[source].ssrc? ^ tag)
+            .then_some(index)
+    }
+
+    fn needs_bus(&self) -> bool {
+        self.buses.is_some() && self.cursor.and_then(|ts| self.bus_slot_at(ts)).is_none()
+    }
+
+    // An active bus can use the tracks' existing reorder budget. Never
+    // repeatedly hold tracks for a disconnected port or a legacy sender.
+    pub fn wait_for_bus(&self) -> bool {
+        self.buses.as_ref().is_some_and(|b| b.consecutive_gaps < 3) && self.needs_bus()
+    }
+
+    pub fn take_buses(&mut self) -> Option<BusFrames> {
+        let slot = self.cursor.and_then(|ts| self.bus_slot_at(ts));
+        let buses = self.buses.as_mut()?;
+        if let Some(index) = slot {
+            buses.received += 1;
+            buses.consecutive_gaps = 0;
+            return buses.slots[index].take().map(|p| p.frames);
+        }
+        buses.consecutive_gaps = buses.consecutive_gaps.saturating_add(1);
+        buses.missing += MS as u64;
+        None
+    }
+
+    pub fn bus_counters(&self) -> Option<(u64, u64)> {
+        self.buses.as_ref().map(|b| (b.received, b.missing))
     }
 
     pub fn split(&self) -> bool {
@@ -493,6 +637,9 @@ impl Timeline {
     }
 
     pub fn report(&self) {
+        if let Some((received, missing)) = self.bus_counters() {
+            eprintln!("buses: packets={received} missing_frames={missing}");
+        }
         eprintln!("rx: packets={:?} missing_flow_frames={} late={} invalid={} duplicates={} resets={} leading_partial={} interval_error_us p99={} p999={} max={}",
             self.packets,self.missing,self.late,self.invalid,self.duplicates,self.restarts,self.leading_partial,
             self.jitter.percentile(990),self.jitter.percentile(999),self.jitter.max);
@@ -554,6 +701,28 @@ impl Timeline {
     pub fn insert(&mut self, d: Datagram) {
         let f = d.flow;
         let b = d.bytes;
+        if f == 2 {
+            if let Some(buses) = &mut self.buses {
+                if b.len() == 12 + 3 * BUS_CH * MS && b[0] == 0x80 && b[1] & 0x7f == 96 {
+                    buses.insert(b);
+                    // A matching late packet reopens the reorder window,
+                    // including when the bus always trails the track pair.
+                    if buses.consecutive_gaps >= 3 {
+                        let ts = u32::from_be_bytes(b[4..8].try_into().unwrap());
+                        if self
+                            .cursor
+                            .is_some_and(|now| now.wrapping_sub(ts) < (100 * MS) as u32)
+                            && self.bus_slot_at(ts).is_some()
+                        {
+                            self.buses.as_mut().unwrap().consecutive_gaps = 0;
+                        }
+                    }
+                    return;
+                }
+            }
+            self.invalid += 1;
+            return;
+        }
         let width = if self.split { 8 } else { CH };
         if b.len() <= 12
             || b[0] != 0x80
@@ -667,8 +836,7 @@ impl Timeline {
                 .iter_mut()
                 .zip(raw.chunks_exact(3))
             {
-                let sample = i32::from_be_bytes([s[0], s[1], s[2], 0]);
-                *out = sample as f32 / 2147483648.0;
+                *out = l24(s);
             }
         }
         fresh
@@ -703,7 +871,7 @@ pub fn test_packet(q: &mut Timeline, flow: usize, n: u32) {
     bytes[0] = 0x80;
     bytes[1] = 96;
     bytes[2..4].copy_from_slice(&(n as u16).to_be_bytes());
-    bytes[4..8].copy_from_slice(&(n * MS as u32).to_be_bytes());
+    bytes[4..8].copy_from_slice(&n.wrapping_mul(MS as u32).to_be_bytes());
     bytes[11] = flow as u8 + 1;
     for (i, s) in bytes[12..].chunks_exact_mut(3).enumerate() {
         s[0] = (flow * 8 + i % 8 + 1) as u8;
@@ -755,6 +923,47 @@ mod tests {
             bytes: &bytes,
             arrival,
         });
+    }
+
+    #[test]
+    fn bus_must_match_track_source_sequence_and_time_even_when_lower_port_is_missing() {
+        use clap::Parser;
+        let args = Args::parse_from(["spante-rx", "--null", "--split", "--buses"]);
+        for track_port in 0..2 {
+            let mut q = Timeline::from_args(&args);
+            let mut b = [0; 12 + MS * BUS_CH * 3];
+            b[0] = 0x80;
+            b[1] = 96;
+            b[2..4].copy_from_slice(&123u16.to_be_bytes());
+            b[4..8].copy_from_slice(&456u32.to_be_bytes());
+            b[8..12].copy_from_slice(&0x40000001u32.to_be_bytes());
+            b[12] = 64;
+            inject(&mut q, 2, &b[..b.len() - 1]);
+            assert_eq!(q.invalid, 1);
+            for byte in [3, 7, 8] {
+                let mut wrong = b;
+                wrong[byte] ^= 1;
+                inject(&mut q, 2, &wrong);
+            }
+            assert_eq!(q.depth(), 0);
+            send(
+                &mut q,
+                track_port,
+                [1, 0x80000001][track_port],
+                123,
+                456,
+                12,
+            );
+            assert!(q.needs_bus());
+            // An unrelated marker on the bus port cannot reset the pair.
+            b[1] |= 128;
+            inject(&mut q, 2, &b);
+            inject(&mut q, 2, &b);
+            assert_eq!(q.restarts, 0);
+            assert_eq!(q.depth(), MS);
+            assert_eq!(q.take_buses().unwrap()[0][0], 0.5);
+            assert_eq!(q.bus_counters(), Some((1, 0)));
+        }
     }
 
     #[test]

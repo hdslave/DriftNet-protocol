@@ -19,38 +19,54 @@ identifiers below are 16 lowercase hex digits.
 | Message | Direction and action |
 | --- | --- |
 | `SPANTE1 SP16 id` | The available unit broadcasts once per second. |
-| `SPANTE1 SELECT id` | The Mac requests this unit after opening both media ports and starting the device callback. |
+| `SPANTE1 SELECT id` | The Mac requests this unit after opening the required media ports and starting the device callback. |
 | `SPANTE1 OFFER id key` | The unit reserves the peer for two seconds and sends its random challenge. |
 | `SPANTE1 BUSY id` | Another peer holds the reservation or stream. |
+| `SPANTE1 BUSES key` | The Mac requests the third flow before PLAY and on renewal. This optional message cannot start or renew a lease. |
 | `SPANTE1 PLAY key` | The Mac confirms, then renews once per second. The unit streams to the validated peer. |
 | `SPANTE1 STOP key` | The Mac releases the stream. Four seconds without renewal also release it. |
 
 The app passes `--source` to the receiver so only the selected address can
-prime either flow or update its timeline. The unit pauses announcements
+prime a flow or update its timeline. The unit pauses announcements
 and address scans during a take. The audio callback never runs discovery,
 DHCP, resampling or networking.
 
-## Two flows, one timeline
+## Track and bus flows on one timeline
 
-| Tracks | UDP | Encoding | Packet duration | Payload |
+| Inputs | UDP | Encoding | Packet duration | Payload |
 | --- | --- | --- | --- | --- |
 | 1–8 | 5004 | RTP PT 96, L24/48000/8 | 1 ms | 1152 bytes |
 | 9–16 | 5006 | RTP PT 96, L24/48000/8 | 1 ms | 1152 bytes |
+| 17–22 (optional) | 5008 | RTP PT 96, L24/48000/6 | 1 ms | 864 bytes |
+
+The bus payload contains master L/R, post-FX return L/R and headphone L/R
+in that order. The network master defaults to the output of the master
+DSI insert. Pre DSI taps its input. The selector leaves local audio, XY
+and the other network channels unchanged. Global mute affects every channel.
+
+DriftOS **Stereo Buses → Auto** enables this flow on request. Older peers
+can keep using PLAY alone. Manual routes require **On**. The CLI uses
+`--split --buses` for 22 channels and `--split` for 16. The test sender
+uses `-s -B` for 22. Add `-H` to drop only the bus flow for nine seconds.
 
 In split mode each packet contains the 12-byte RTP v2 header and 48 frames
 of interleaved big-endian samples. The first packet has the marker bit set.
-The two streams have independent SSRCs, aligned timestamps and a common
+All flows have distinct SSRCs, aligned timestamps and a common
 48 kHz sample clock. Each RTP timestamp advances by 48 modulo 2^32.
-Uncompressed audio takes 18.432 Mbit/s before headers.
+Each tick uses the same 16-bit sequence number on all three ports. Relative
+to the lower track SSRC, the upper track SSRC flips bit 31 and the bus SSRC
+flips bit 30. The receiver checks bus sequence, timestamp and SSRC against
+a track flow. A bus packet cannot start or reset the track timeline.
+Uncompressed audio takes 18.432 Mbit/s for 16 channels or 25.344 Mbit/s for
+22 before headers.
 
-The receiver accepts this fixed two-port profile. Both flows must have the same
-RTP time base. It does not negotiate arbitrary stream configurations. Use only
-one sender per port pair and destination. The original v0 test uses one port,
+The receiver accepts this fixed profile with a shared RTP time base. It does not negotiate arbitrary stream configurations. Use only
+one sender per port set and destination. The original v0 test uses one port,
 a single 16-channel payload and variable frame counts.
 
 The DriftOS engine runs at 44.1 kHz. When streaming, it copies one 64-frame
 post-fader block per track to a bounded single-producer queue. A separate
-worker converts all tracks together to 48 kHz and sends the two packets. In
+worker converts all active channels together to 48 kHz and sends the packets. In
 direct mode the worker paces against the unadjusted local oscillator
 (`CLOCK_MONOTONIC_RAW` when available, otherwise `CLOCK_MONOTONIC`).
 For each sleep it translates the remaining interval to a monotonic deadline,
@@ -60,9 +76,10 @@ requires a separately disciplined UTC system clock and correct offset.
 Neither pacing mode changes the unit's clock.
 
 The sender targets one packet per flow per millisecond. Direct unicast
-sends the two packets back to back in the same worker wake. Multicast
-and externally clocked routes schedule them half a millisecond apart.
-Both packets carry the same presentation timestamp. Each subsequent direct pair
+sends all packets back to back in the same worker wake. Multicast
+and externally clocked routes space the two track packets half a millisecond
+apart. The optional bus packet goes just before the lower tracks, with no
+extra wake. All packets for one tick carry the same presentation timestamp. Each subsequent direct pair
 advances by 48 samples even if a delayed producer needs a new send deadline.
 When enough audio is queued, the worker prepares the next pair during the
 previous send's wake-up. It estimates the queue fill at the normal preparation
@@ -97,6 +114,13 @@ pairs at the front of the timeline before reading more. This preserves
 those frames if a later packet restarts the stream. Capture reports a
 failure if packets were late, a gap needed silence or the stream reset.
 The partial file is retained.
+A missing bus packet can use the existing reorder window. Only the six
+bus channels are zero-filled if it misses playback. After three consecutive
+misses, complete track pairs proceed immediately until a matching bus
+packet returns. M3 meter snapshots include 22 peaks, the adaptive reserve
+(0 for fixed), accepted bus packets and bus gap frames. The original
+16-channel M1/M2 reports are unchanged.
+
 A missing half becomes silence on only those eight tracks when its reorder
 window expires. After three consecutive losses on the same port, the receiver
 keeps one packet for the staggered return. A complete pair restores normal

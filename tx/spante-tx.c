@@ -39,6 +39,7 @@ static int request_periodic(void) {
 #endif
 
 #define CH 16
+#define BUS_CH 6
 #define RATE 48000
 
 static uint64_t now_ns(void) {
@@ -64,11 +65,17 @@ int main(int argc, char **argv) {
   const char *refpath = NULL;
   int port = 0, secs = 20, fpp = 24, ttl = 1, opt;
   int port_set = 0;
-  int split = 0, periodic = 0, gap = 0;
-  while ((opt = getopt(argc, argv, "RGsg:p:d:f:t:r:")) != -1) {
+  int split = 0, periodic = 0, gap = 0, bus_gap = 0, buses = 0;
+  while ((opt = getopt(argc, argv, "BRGHsg:p:d:f:t:r:")) != -1) {
     switch (opt) {
+    case 'B':
+      buses = 1;
+      break;
     case 'R':
       periodic = 1;
+      break;
+    case 'H':
+      bus_gap = 1;
       break;
     case 'G':
       gap = 1;
@@ -96,7 +103,7 @@ int main(int argc, char **argv) {
       refpath = optarg;
       break;
     default:
-      fprintf(stderr, "usage: spante-tx [-R] [-G] [-s] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
+      fprintf(stderr, "usage: spante-tx [-R] [-G] [-s [-B [-H]]] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
       return 1;
     }
   }
@@ -111,11 +118,20 @@ int main(int argc, char **argv) {
     return 1;
   }
 #endif
+  if (bus_gap && (!buses || refpath || gap)) {
+    fprintf(stderr, "-H needs -B without -G or a reference file\n");
+    return 1;
+  }
+  if (buses && !split) {
+    fprintf(stderr, "-B needs -s\n");
+    return 1;
+  }
+  const int channels = buses ? CH + BUS_CH : CH;
   if (split)
     fpp = 48;
   if (!port_set)
     port = split ? 5004 : 16160;
-  if (port < 1 || port > 65535 - 2 * split || secs < 1 || secs > 36000 ||
+  if (port < 1 || port > 65535 - 2 * (split + buses) || secs < 1 || secs > 36000 ||
       fpp < 1 || fpp > 256 || ttl < 0 || ttl > 255) {
     fprintf(stderr, "invalid port, duration, packet size or ttl\n");
     return 1;
@@ -149,6 +165,7 @@ int main(int argc, char **argv) {
   }
 
   uint8_t pkt[12 + 256 * CH * 3];
+  uint8_t bus[12 + 48 * BUS_CH * 3];
   uint8_t upper[12 + 48 * CH / 2 * 3];
   if ((size_t)fpp * CH * 3 + 12 > sizeof(pkt)) {
     fprintf(stderr, "frames/pkt too large\n");
@@ -156,9 +173,9 @@ int main(int argc, char **argv) {
   }
   uint16_t seq = 0;
   uint32_t ssrc = (uint32_t)rand() ^ (uint32_t)getpid() ^ (uint32_t)now_ns();
-  double phase[CH] = {0};
-  double step[CH];
-  for (int c = 0; c < CH; c++)
+  double phase[CH + BUS_CH] = {0};
+  double step[CH + BUS_CH];
+  for (int c = 0; c < channels; c++)
     step[c] = 2.0 * M_PI * (200 + c * 50) / RATE;
 
   uint64_t interval = (uint64_t)fpp * 1000000000u / RATE;
@@ -191,25 +208,29 @@ int main(int argc, char **argv) {
     pkt[10] = (uint8_t)(ssrc >> 8);
     pkt[11] = (uint8_t)ssrc;
     /* payload + ref */
-    int32_t frame[CH];
-    size_t o = 12, hi = 12;
+    int32_t frame[CH + BUS_CH];
+    size_t o = 12, hi = 12, extra = 12;
+    if (buses) {
+      memcpy(bus, pkt, 12);
+      bus[8] ^= 0x40;
+    }
     if (split) {
       memcpy(upper, pkt, 12);
       upper[8] ^= 0x80;
     }
     for (int i = 0; i < n; i++) {
-      for (int c = 0; c < CH; c++) {
+      for (int c = 0; c < channels; c++) {
         phase[c] += step[c];
         int32_t s = (int32_t)(sin(phase[c]) * 0.8 * 2147483647.0) & ~0xFF;
         frame[c] = s;
         int second = split && c >= CH / 2;
-        size_t *at = second ? &hi : &o;
-        uint8_t *data = second ? upper : pkt;
+        size_t *at = c >= CH ? &extra : second ? &hi : &o;
+        uint8_t *data = c >= CH ? bus : second ? upper : pkt;
         data[(*at)++] = (uint8_t)((uint32_t)s >> 24);
         data[(*at)++] = (uint8_t)((uint32_t)s >> 16);
         data[(*at)++] = (uint8_t)((uint32_t)s >> 8);
       }
-      if (ref && fwrite(frame, sizeof(frame), 1, ref) != 1) {
+      if (ref && fwrite(frame, sizeof(*frame) * channels, 1, ref) != 1) {
         perror("fwrite ref");
         return 1;
       }
@@ -221,6 +242,15 @@ int main(int argc, char **argv) {
       late++;
     if (first > deadline + max_late)
       max_late = first - deadline;
+    if (bus_gap && sent_frames >= 4 * RATE && sent_frames < 13 * RATE) {
+      skipped++;
+    } else if (buses) {
+      dst.sin_port = htons((uint16_t)(port + 4));
+      if (sendto(fd, bus, extra, 0, (struct sockaddr *)&dst, sizeof(dst)) < 0) {
+        perror("sendto bus");
+        return 1;
+      }
+    }
     dst.sin_port = htons((uint16_t)port);
     ssize_t w = sendto(fd, pkt, o, 0, (struct sockaddr *)&dst, sizeof(dst));
     if (w >= 0 && split) {
@@ -252,6 +282,6 @@ int main(int argc, char **argv) {
     return 1;
   }
   fprintf(stderr, "tx: worst scheduled send %llu us late\n", (unsigned long long)(max_late / 1000));
-  fprintf(stderr, "tx: %ld packets, %ld frames, %ld late\n", npkt * (1 + split) - skipped, sent_frames, late);
+  fprintf(stderr, "tx: %ld packets, %ld frames, %ld late\n", npkt * (1 + split + buses) - skipped, sent_frames, late);
   return 0;
 }

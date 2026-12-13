@@ -1,7 +1,7 @@
 // MIT OR Apache-2.0. See LICENSE-MIT, LICENSE-APACHE.
 // The network worker owns the timeline and the resampler. The device callback
 // only reads a bounded SPSC ring and publishes counters. No locks or allocation.
-use crate::net::{self, Frame, CH, MS, RATE};
+use crate::net::{self, CH, FULL, MS, RATE};
 use crate::Args;
 #[cfg(feature = "live")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -34,20 +34,21 @@ impl Stats {
     }
 }
 
-struct Output {
+struct Output<const N: usize = CH> {
     start: Instant,
     rate: u32,
-    ring: Consumer<(usize, Frame)>,
+    ring: Consumer<(usize, [f32; N])>,
     stats: Arc<Stats>,
     generation: usize,
     playing: bool,
     track: Option<usize>,
     preview: bool,
+    bus: Option<usize>,
 }
 
 // Equal-power gain for 16 uncorrelated tracks. Keep ordinary levels linear
 // and smoothly bound coincident peaks, with no lookahead or gain state.
-fn preview_mix(samples: &Frame) -> f32 {
+fn preview_mix(samples: &[f32]) -> f32 {
     let x = samples.iter().sum::<f32>() * 0.25;
     let excess = x.abs() - 0.75;
     if excess <= 0.0 {
@@ -57,7 +58,7 @@ fn preview_mix(samples: &Frame) -> f32 {
     }
 }
 
-impl Output {
+impl<const N: usize> Output<N> {
     fn drain(&mut self, dst: &mut [f32], channels: usize) {
         self.drain_at(dst, channels, self.start.elapsed().as_micros() as u64);
     }
@@ -100,7 +101,8 @@ impl Output {
         let (a, b) = chunk.as_slices();
         // Full stereo and full multichannel callbacks overwrite every sample.
         // Still clear startup padding, underruns and unused device channels.
-        let writes_all = channels == 2 || (channels == CH && self.track.is_none());
+        let writes_all =
+            channels == 2 || (channels == N && self.track.is_none() && self.bus.is_none());
         if !writes_all || got * channels != dst.len() {
             dst.fill(0.0);
         }
@@ -109,12 +111,15 @@ impl Output {
             for (out, (_, samples)) in dest.chunks_exact_mut(channels).zip(src) {
                 if let Some(c) = self.track {
                     out[..2].fill(samples[c]);
+                } else if let Some(start) = self.bus {
+                    out[..2].copy_from_slice(&samples[start..start + 2]);
                 } else if channels >= CH {
-                    out[..CH].copy_from_slice(samples);
+                    let count = channels.min(N);
+                    out[..count].copy_from_slice(&samples[..count]);
                 } else if self.preview {
-                    out[..2].fill(preview_mix(samples));
+                    out[..2].fill(preview_mix(&samples[..CH]));
                 } else {
-                    out[..2].fill(samples.iter().sum::<f32>() / CH as f32);
+                    out[..2].fill(samples[..CH].iter().sum::<f32>() / CH as f32);
                 }
             }
         }
@@ -161,20 +166,27 @@ impl Output {
 
 // One snapshot per 50 ms. Only the reporter formats text or writes to
 // the GUI pipe. If the GUI is slow, keep the peaks until the next free slot.
-struct Snapshot {
+struct Snapshot<const N: usize> {
+    buses: Option<(u64, u64)>,
     counters: [u64; 11],
     reserve_ms: Option<usize>,
-    peaks: Frame,
+    peaks: [f32; N],
 }
 
-fn meters() -> Producer<Snapshot> {
-    let (tx, mut rx) = RingBuffer::<Snapshot>::new(2);
+fn meters<const N: usize>() -> Producer<Snapshot<N>> {
+    let (tx, mut rx) = RingBuffer::<Snapshot<N>>::new(2);
     std::thread::spawn(move || {
         use std::io::Write;
         let stdout = io::stdout();
         loop {
             if let Ok(m) = rx.pop() {
-                let mut line = String::from(if m.reserve_ms.is_some() { "M2" } else { "M1" });
+                let mut line = String::from(if m.buses.is_some() {
+                    "M3"
+                } else if m.reserve_ms.is_some() {
+                    "M2"
+                } else {
+                    "M1"
+                });
                 use std::fmt::Write as _;
                 for value in m.counters {
                     let _ = write!(&mut line, " {value}");
@@ -182,7 +194,13 @@ fn meters() -> Producer<Snapshot> {
                 for x in m.peaks {
                     let _ = write!(&mut line, " {x:.6}");
                 }
-                if let Some(ms) = m.reserve_ms {
+                if let Some((received, missing)) = m.buses {
+                    let _ = write!(
+                        &mut line,
+                        " {} {received} {missing}",
+                        m.reserve_ms.unwrap_or(0)
+                    );
+                } else if let Some(ms) = m.reserve_ms {
                     let _ = write!(&mut line, " {ms}");
                 }
                 if writeln!(stdout.lock(), "{line}").is_err() {
@@ -205,13 +223,13 @@ struct AdaptiveReserve {
     next_increase_us: u64,
 }
 
-struct Worker {
+struct Worker<const N: usize = CH> {
     start: Instant,
-    ring: Producer<(usize, Frame)>,
+    ring: Producer<(usize, [f32; N])>,
     stats: Arc<Stats>,
     timeline: net::Timeline,
     asrc: SincFixedIn<f32>,
-    input: [[f32; MS]; CH],
+    input: [[f32; MS]; N],
     output: Vec<Vec<f32>>,
     prime: usize,
     adaptive: Option<AdaptiveReserve>,
@@ -228,11 +246,11 @@ struct Worker {
     catchup_ms: u64,
     peak_correction: f64,
     generation: usize,
-    peaks: Frame,
+    peaks: [f32; N],
 }
 
-impl Worker {
-    fn new(args: &Args, rate: u32) -> io::Result<(Self, Output)> {
+impl<const N: usize> Worker<N> {
+    fn new(args: &Args, rate: u32) -> io::Result<(Self, Output<N>)> {
         let base = rate as f64 / RATE as f64;
         let params = SincInterpolationParameters {
             sinc_len: 64,
@@ -241,7 +259,7 @@ impl Worker {
             interpolation: SincInterpolationType::Linear,
             window: WindowFunction::BlackmanHarris2,
         };
-        let asrc = SincFixedIn::new(base, 1.01, params, MS, CH).map_err(io::Error::other)?;
+        let asrc = SincFixedIn::new(base, 1.01, params, MS, N).map_err(io::Error::other)?;
         let output = asrc.output_buffer_allocate(true);
         // The ring and callback count device frames. The reorder window
         // always counts 48 kHz network frames, even on a 44.1 kHz device.
@@ -280,15 +298,21 @@ impl Worker {
             playing: false,
             track: args.track.map(|n| n as usize - 1),
             preview: args.preview,
+            bus: match args.bus.as_deref() {
+                Some("master") => Some(CH),
+                Some("fx") => Some(CH + 2),
+                Some("phones") => Some(CH + 4),
+                _ => None,
+            },
         };
         Ok((
             Self {
                 start,
                 ring: tx,
                 stats,
-                timeline: net::Timeline::new(args.split),
+                timeline: net::Timeline::from_args(args),
                 asrc,
-                input: [[0.0; MS]; CH],
+                input: [[0.0; MS]; N],
                 output,
                 prime,
                 adaptive,
@@ -305,7 +329,7 @@ impl Worker {
                 catchup_ms: 0,
                 peak_correction: 0.0,
                 generation: 0,
-                peaks: [0.0; CH],
+                peaks: [0.0; N],
             },
             out,
         ))
@@ -365,7 +389,7 @@ impl Worker {
         let mut retried = false;
         let mut drained = false;
         while self.timeline.depth() >= MS {
-            if !self.timeline.complete(MS) {
+            if !self.timeline.complete(MS) || (N == FULL && self.timeline.wait_for_bus()) {
                 // Once three successive packets on one port really missed
                 // their deadlines, stop waiting a full reserve for that
                 // port on every tick. Keep one packet for the staggered
@@ -436,6 +460,23 @@ impl Worker {
                 } else {
                     0
                 };
+            }
+            if N == FULL {
+                let buses = self.timeline.take_buses();
+                for (c, (plane, peak)) in self.input[CH..]
+                    .iter_mut()
+                    .zip(&mut self.peaks[CH..])
+                    .enumerate()
+                {
+                    if let Some(frames) = &buses {
+                        for (sample, frame) in plane.iter_mut().zip(frames) {
+                            *sample = frame[c];
+                            *peak = peak.max(sample.abs());
+                        }
+                    } else {
+                        plane.fill(0.0);
+                    }
+                }
             }
             self.timeline.pop_ms(|i, samples| {
                 for ((plane, peak), &sample) in
@@ -523,7 +564,7 @@ impl Worker {
         Ok(())
     }
 
-    fn publish(&mut self, tx: &mut Producer<Snapshot>) -> io::Result<()> {
+    fn publish(&mut self, tx: &mut Producer<Snapshot<N>>) -> io::Result<()> {
         if tx.is_abandoned() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -547,6 +588,7 @@ impl Worker {
         if tx
             .push(Snapshot {
                 counters,
+                buses: self.timeline.bus_counters(),
                 reserve_ms: self.adaptive.as_ref().map(|_| self.budget / MS),
                 peaks: self.peaks,
             })
@@ -629,6 +671,10 @@ impl Worker {
             || self.timeline.missing > 0
             || self.timeline.late > 0
             || self.timeline.restarts > 0
+            || self
+                .timeline
+                .bus_counters()
+                .is_some_and(|(received, gaps)| received == 0 || gaps != 0)
         {
             return Err(io::Error::other("no playout or discontinuous audio"));
         }
@@ -636,19 +682,19 @@ impl Worker {
     }
 }
 
-pub fn run_null(args: &Args) -> io::Result<()> {
-    let (mut worker, mut out) = Worker::new(args, RATE)?;
+pub fn run_null<const N: usize>(args: &Args) -> io::Result<()> {
+    let (mut worker, mut out) = Worker::<N>::new(args, RATE)?;
     // Match a small device callback. Absolute deadlines avoid timer drift.
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             net::interactive();
-            let mut buf = [0.0; MS * CH];
+            let mut buf = vec![0.0; MS * N];
             let mut deadline = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 deadline += Duration::from_millis(1);
                 std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-                out.drain(&mut buf, CH);
+                out.drain(&mut buf, N);
             }
         });
         let result = worker.receive(args);
@@ -658,7 +704,7 @@ pub fn run_null(args: &Args) -> io::Result<()> {
 }
 
 #[cfg(feature = "live")]
-pub fn run_live(args: &Args) -> io::Result<()> {
+pub fn run_live<const N: usize>(args: &Args) -> io::Result<()> {
     let host = cpal::default_host();
     if args.list_devices {
         for dev in host.output_devices().map_err(io::Error::other)? {
@@ -712,14 +758,14 @@ pub fn run_live(args: &Args) -> io::Result<()> {
     }
     if cfg.sample_format() != cpal::SampleFormat::F32
         || channels < 2
-        || args.multichannel && channels < CH
+        || args.multichannel && channels < N
     {
-        return Err(io::Error::other(
-            "need an F32 device with stereo or the requested 16 outputs",
-        ));
+        return Err(io::Error::other(format!(
+            "need an F32 device with stereo or the requested {N} outputs"
+        )));
     }
     let rate = cfg.sample_rate().0;
-    let (mut worker, mut out) = Worker::new(args, rate)?;
+    let (mut worker, mut out) = Worker::<N>::new(args, rate)?;
     let stats = worker.stats.clone();
     eprintln!(
         "{}: {} Hz, {} outputs, {} ms target, {}",
@@ -729,6 +775,8 @@ pub fn run_live(args: &Args) -> io::Result<()> {
         args.latency_ms,
         if args.track.is_some() {
             "solo"
+        } else if let Some(bus) = &args.bus {
+            bus
         } else if channels >= CH {
             "separate tracks"
         } else if args.preview {
@@ -766,7 +814,155 @@ mod tests {
 
     fn pair(rate: u32, ms: &str) -> (Worker, Output) {
         let args = Args::parse_from(["spante-rx", "--split", "--null", "--latency-ms", ms]);
-        Worker::new(&args, rate).unwrap()
+        Worker::<CH>::new(&args, rate).unwrap()
+    }
+
+    fn bus_tick(q: &mut net::Timeline, n: u32) {
+        let mut bytes = [0u8; 12 + MS * net::BUS_CH * 3];
+        bytes[0] = 0x80;
+        bytes[1] = 96;
+        bytes[2..4].copy_from_slice(&(n as u16).to_be_bytes());
+        bytes[4..8].copy_from_slice(&n.wrapping_mul(MS as u32).to_be_bytes());
+        bytes[8..12].copy_from_slice(&0x40000001u32.to_be_bytes());
+        for (i, sample) in bytes[12..].chunks_exact_mut(3).enumerate() {
+            sample[0] = (CH + i % net::BUS_CH + 1) as u8;
+        }
+        net::inject(q, 2, &bytes);
+    }
+
+    #[test]
+    fn buses_follow_tracks_through_reordering_rollover_and_bus_outage() {
+        let args = Args::parse_from([
+            "spante-rx",
+            "--null",
+            "--split",
+            "--buses",
+            "--latency-ms",
+            "4",
+            "--max-latency-ms",
+            "8",
+        ]);
+        let (mut w, mut out) = Worker::<FULL>::new(&args, RATE).unwrap();
+        let mut audio = [0.0; FULL * MS];
+        for tick in 0..2000u32 {
+            let n = u32::MAX.wrapping_sub(1000).wrapping_add(tick);
+            let present = !(700..900).contains(&tick);
+            if present && tick % 2 == 0 {
+                bus_tick(&mut w.timeline, n);
+            }
+            for f in 0..2 {
+                net::test_packet(&mut w.timeline, f, n);
+                w.pump().unwrap();
+            }
+            if present && tick % 2 != 0 {
+                bus_tick(&mut w.timeline, n);
+                w.pump().unwrap();
+            }
+            out.drain_at(&mut audio, FULL, u64::from(tick) * 1000);
+            if tick > 30 {
+                for frame in audio.chunks_exact(FULL) {
+                    for (c, &sample) in frame.iter().enumerate() {
+                        if c >= CH && ((700..730).contains(&tick) || (900..930).contains(&tick)) {
+                            continue;
+                        }
+                        let expected = if c >= CH && !present {
+                            0.0
+                        } else {
+                            (c + 1) as f32 / 128.0
+                        };
+                        assert!(
+                            (sample - expected).abs() < 0.0001,
+                            "tick {tick}, channel {c}, sample {sample}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(w.timeline.bus_counters(), Some((1800, 200 * MS as u64)));
+        assert_eq!(
+            (w.timeline.missing, w.timeline.restarts, w.timeline.late),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (w.budget, w.stats.under.load(Ordering::Relaxed)),
+            (4 * MS, 0)
+        );
+    }
+
+    #[test]
+    fn losing_buses_does_not_interrupt_tracks_at_small_callback_sizes() {
+        for reserve in ["2", "4", "5"] {
+            for quantum in [64, 128] {
+                let args = Args::parse_from([
+                    "spante-rx",
+                    "--null",
+                    "--split",
+                    "--buses",
+                    "--latency-ms",
+                    reserve,
+                ]);
+                let (mut w, mut out) = Worker::<FULL>::new(&args, RATE).unwrap();
+                let mut data = vec![0.0; quantum * FULL];
+                let mut next = 0;
+                for callback in 0..48000 / quantum {
+                    let now = callback * quantum;
+                    while next * MS <= now {
+                        // Start on a 16-track sender. After a gap the bus
+                        // always arrives after the track pair for its tick.
+                        for f in 0..2 {
+                            net::test_packet(&mut w.timeline, f, next as u32);
+                            w.pump().unwrap();
+                        }
+                        if (100..400).contains(&next) || next >= 700 {
+                            bus_tick(&mut w.timeline, next as u32);
+                            w.pump().unwrap();
+                        }
+                        next += 1;
+                    }
+                    out.drain_at(&mut data, FULL, (now * 1_000_000 / 48000) as u64);
+                    if callback > 20 {
+                        for frame in data.chunks_exact(FULL) {
+                            for (i, x) in frame.iter().enumerate() {
+                                if i < CH || now > 740 * MS {
+                                    assert!((x - (i+1) as f32 / 128.0).abs() < 0.0001,
+                                        "reserve {reserve}, quantum {quantum}, tick {next}, channel {i}, sample {x}");
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
+                assert_eq!(w.overflow + w.timeline.missing + w.timeline.restarts, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn all_stereo_previews_keep_left_and_right_separate() {
+        for (name, start) in [("master", CH), ("fx", CH + 2), ("phones", CH + 4)] {
+            let args = Args::parse_from([
+                "spante-rx",
+                "--live",
+                "--split",
+                "--buses",
+                "--preview",
+                "--bus",
+                name,
+            ]);
+            let (mut w, mut out) = Worker::<FULL>::new(&args, RATE).unwrap();
+            let mut audio = [0.0; 2 * MS];
+            for n in 0..50 {
+                bus_tick(&mut w.timeline, n);
+                for f in 0..2 {
+                    net::test_packet(&mut w.timeline, f, n);
+                }
+                w.pump().unwrap();
+                out.drain(&mut audio, 2);
+            }
+            for (i, &sample) in audio.iter().enumerate() {
+                assert!((sample - (start + i % 2 + 1) as f32 / 128.0).abs() < 0.0001);
+            }
+        }
     }
 
     // Run the built CoreAudio plug-in in a local host. The simulated
@@ -787,18 +983,40 @@ mod tests {
             .spawn()
             .unwrap();
         let input = std::env::var_os("SPANTE_TEST_RTP").map(|path| std::fs::read(path).unwrap());
-        let (mut w, mut out) = pair(RATE, "5");
-        let mut data = [0.0; 64 * CH];
-        let mut buffer = [0u8; 64 * CH * 4];
+        // Accept original track-pair fixtures and full DriftOS wire order
+        // (bus, lower, upper). The source generates 200 + 50*c Hz tones.
+        const TRACK_BYTES: usize = 12 + 8 * MS * 3;
+        const BUS_BYTES: usize = 12 + net::BUS_CH * MS * 3;
+        let stride = match input.as_ref() {
+            None => 0,
+            Some(packets) if packets.len() == 5000 * 2 * TRACK_BYTES => 2 * TRACK_BYTES,
+            Some(packets) if packets.len() == 5000 * (2 * TRACK_BYTES + BUS_BYTES) => {
+                2 * TRACK_BYTES + BUS_BYTES
+            }
+            _ => panic!("expected exactly 5000 ticks of RTP data"),
+        };
+        let extended = stride != 2 * TRACK_BYTES;
+        let args = Args::parse_from(["spante-rx", "--null", "--split", "--buses"]);
+        let (mut w, mut out) = Worker::<FULL>::new(&args, RATE).unwrap();
+        let mut data = [0.0; 64 * FULL];
+        let mut buffer = [0u8; 64 * FULL * 4];
         let mut queued = 0;
-        let mut rising = [0usize; CH];
-        let mut last = [0f32; CH];
+        let mut rising = [0usize; FULL];
+        let mut last = [0f32; FULL];
         let mut counted = 0usize;
         for n in 0..5000u32 {
+            let base = n as usize * stride;
+            if let Some(packets) = &input {
+                if extended {
+                    net::inject(&mut w.timeline, 2, &packets[base..base + BUS_BYTES]);
+                }
+            } else {
+                bus_tick(&mut w.timeline, n);
+            }
             for f in [0, 1] {
                 if let Some(packets) = &input {
-                    let offset = (n as usize * 2 + f) * 1164;
-                    net::inject(&mut w.timeline, f, &packets[offset..offset + 1164]);
+                    let offset = base + stride - (2 - f) * TRACK_BYTES;
+                    net::inject(&mut w.timeline, f, &packets[offset..offset + TRACK_BYTES]);
                 } else {
                     net::test_packet(&mut w.timeline, f, n);
                 }
@@ -809,11 +1027,13 @@ mod tests {
                 continue;
             }
             queued -= 64;
-            out.drain(&mut data, CH);
+            out.drain(&mut data, FULL);
             if n > 100 {
-                for frame in data.chunks_exact(CH) {
+                for frame in data.chunks_exact(FULL) {
                     for (track, &x) in frame.iter().enumerate() {
-                        if input.is_none() {
+                        if !extended && track >= CH {
+                            assert_eq!(x, 0.0);
+                        } else if input.is_none() {
                             assert!((x - (track + 1) as f32 / 128.0).abs() < 0.0001);
                         }
                         rising[track] += usize::from(last[track] <= 0.0 && x > 0.0);
@@ -827,6 +1047,10 @@ mod tests {
             }
             host.stdin.as_mut().unwrap().write_all(&buffer).unwrap();
         }
+        // An older two-port fixture may finish while a third flow was absent.
+        if extended {
+            assert_eq!(w.timeline.bus_counters(), Some((5000, 0)));
+        }
         assert!(host.wait().unwrap().success());
         assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
         assert_eq!(
@@ -835,7 +1059,10 @@ mod tests {
         );
         assert_eq!(w.timeline.packets, [5000, 5000]);
         if input.is_some() {
-            for (c, n) in rising.iter().enumerate() {
+            for (c, n) in rising[..if extended { FULL } else { CH }]
+                .iter()
+                .enumerate()
+            {
                 let hz = *n as f64 * f64::from(RATE) / counted as f64;
                 assert!(
                     (hz - (200 + 50 * c) as f64).abs() < 1.5,
@@ -878,7 +1105,7 @@ mod tests {
     #[test]
     fn preview_gain_preserves_quiet_mix_and_bounds_correlated_peaks() {
         let args = Args::parse_from(["spante-rx", "--split", "--live", "--preview"]);
-        let (mut worker, mut out) = Worker::new(&args, RATE).unwrap();
+        let (mut worker, mut out) = Worker::<CH>::new(&args, RATE).unwrap();
         let mut one = [0.0; CH];
         one[15] = 0.5;
         for frame in [one, [0.125; CH], [1.0; CH], [-1.0; CH], [0.0; CH], one] {
@@ -905,7 +1132,7 @@ mod tests {
     #[test]
     fn preview_clears_startup_and_underrun_padding() {
         let args = Args::parse_from(["spante-rx", "--split", "--live", "--preview"]);
-        let (mut worker, mut out) = Worker::new(&args, RATE).unwrap();
+        let (mut worker, mut out) = Worker::<CH>::new(&args, RATE).unwrap();
         let prime = out.stats.prime.load(Ordering::Relaxed);
         for _ in 0..=prime {
             worker.ring.push((0, [0.125; CH])).unwrap();
@@ -1449,9 +1676,9 @@ mod tests {
 
     type JitterResult = (usize, u64, u64, u64, usize);
 
-    // Two separately delayed packets per millisecond, including a sequence wrap.
+    // Two or three separately delayed packets per millisecond, including a sequence wrap.
     // Count partial output blocks as well as short or missing network input.
-    fn jitter_trial(
+    fn jitter_trial<const N: usize>(
         ms: &str,
         quantum: usize,
         stagger: u32,
@@ -1460,23 +1687,34 @@ mod tests {
         max_ms: Option<&str>,
     ) -> (JitterResult, usize) {
         let mut args = vec!["spante-rx", "--split", "--null", "--latency-ms", ms];
+        if N == FULL {
+            args.push("--buses");
+        }
         if let Some(max_ms) = max_ms {
             args.extend(["--max-latency-ms", max_ms]);
         }
-        let (mut w, mut out) = Worker::new(&Args::parse_from(args), RATE).unwrap();
+        let (mut w, mut out) = Worker::<N>::new(&Args::parse_from(args), RATE).unwrap();
+        let inject_tick = |q: &mut net::Timeline, flow, n| {
+            if flow == 2 {
+                bus_tick(q, n);
+            } else {
+                net::test_packet(q, flow, n);
+            }
+        };
         let mut events = Vec::new();
         // Keep transmitting beyond the last callback even with a slower clock.
         for n in 0..67_010u32 {
-            for f in 0..2usize {
+            for f in 0..if N == FULL { 3 } else { 2 } {
                 let delay = match (n + f as u32) % 3000 {
                     0 | 1 => 3100,
                     2..=4 => 2300,
                     5..=34 => 1500,
                     // An isolated delayed half surrounded by on-time traffic.
                     1500 if f == 1 => 3100,
+                    2000 if f == 2 => 3100,
                     _ => (n * 43 + f as u32 * 7) % 150,
                 };
-                let arrival = n * 1000 + stagger * f as u32 + delay;
+                let arrival = n * 1000 + stagger * u32::from(f == 1) + delay;
                 // A receiver scheduling delay can make several datagrams
                 // available to the worker on the same wake.
                 let wake = if batches && (arrival / 1000) % 3000 < 4 {
@@ -1490,40 +1728,47 @@ mod tests {
         events.sort_unstable();
         let mut next = 0;
         let mut bad = 0;
-        let mut buf = vec![0.0; quantum * CH];
+        let mut buf = vec![0.0; quantum * N];
         for callback in 0..67 * 48000 / quantum {
             let now = (callback * quantum) as u64 * 1_000_000_000_000
                 / (48000 * (1_000_000 + ppm) as u64);
             while next < events.len() && u64::from(events[next].0) <= now {
                 let (ts, flow, n) = events[next];
-                net::test_packet(&mut w.timeline, flow, n);
+                inject_tick(&mut w.timeline, flow, n);
                 next += 1;
                 while next < events.len() && events[next].0 == ts {
                     let (_, f, index) = events[next];
-                    net::test_packet(&mut w.timeline, f, index);
+                    inject_tick(&mut w.timeline, f, index);
                     next += 1;
                 }
                 w.pump_with(u64::from(ts), |q, wait| {
                     while let Some(&(arrival, f, index)) = events.get(next) {
-                        if q.complete(MS) || u64::from(arrival) > (u64::from(ts) + wait).min(now) {
+                        if (q.complete(MS) && !q.wait_for_bus())
+                            || u64::from(arrival) > (u64::from(ts) + wait).min(now)
+                        {
                             break;
                         }
-                        net::test_packet(q, f, index);
+                        inject_tick(q, f, index);
                         next += 1;
                     }
                     Ok(())
                 })
                 .unwrap();
             }
-            out.drain_at(&mut buf, CH, now);
+            out.drain_at(&mut buf, N, now);
             if callback > 20
                 && buf
                     .iter()
                     .enumerate()
-                    .any(|(i, sample)| (sample - (i % CH + 1) as f32 / 128.0).abs() > 0.0001)
+                    .any(|(i, sample)| (sample - (i % N + 1) as f32 / 128.0).abs() > 0.0001)
             {
                 bad += 1;
             }
+        }
+        if N == FULL {
+            let (received, gaps) = w.timeline.bus_counters().unwrap();
+            assert!(received > 66_950);
+            assert_eq!(gaps, 0);
         }
         (
             (
@@ -1538,12 +1783,24 @@ mod tests {
     }
 
     #[test]
+    fn all_22_channels_cover_independent_bursts_and_sequence_wrap() {
+        for quantum in [64, 128] {
+            for stagger in [0, 500] {
+                assert_eq!(
+                    jitter_trial::<FULL>("4", quantum, stagger, 0, false, Some("8")),
+                    ((0, 0, 0, 0, 0), 4)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn four_and_five_ms_absorb_reordering_and_3100_us_bursts() {
         for quantum in [64, 128] {
             for ms in ["4", "5"] {
                 for offset in [0, 500] {
                     assert_eq!(
-                        jitter_trial(ms, quantum, offset, 0, false, None).0,
+                        jitter_trial::<CH>(ms, quantum, offset, 0, false, None).0,
                         (0, 0, 0, 0, 0),
                         "{ms} ms, {quantum} frames, {offset} us stagger"
                     );
@@ -1557,11 +1814,11 @@ mod tests {
         for quantum in [64, 128] {
             for stagger in [0, 500] {
                 assert_eq!(
-                    jitter_trial("4", quantum, stagger, 0, false, Some("8")),
+                    jitter_trial::<CH>("4", quantum, stagger, 0, false, Some("8")),
                     ((0, 0, 0, 0, 0), 4),
                 );
                 let ((under, late, missing, overflow, bad), reserve) =
-                    jitter_trial("4", quantum, stagger, 250, true, Some("8"));
+                    jitter_trial::<CH>("4", quantum, stagger, 250, true, Some("8"));
                 assert_eq!(reserve, 6, "{quantum} frames, {stagger} us stagger");
                 assert!(under <= 2 && late <= 1 && missing <= MS as u64 && bad <= 6);
                 assert_eq!(overflow, 0);
@@ -1580,7 +1837,7 @@ mod tests {
             "--max-latency-ms",
             "6",
         ]);
-        let (mut w, out) = Worker::new(&args, 44_100).unwrap();
+        let (mut w, out) = Worker::<CH>::new(&args, 44_100).unwrap();
         w.timeline.missing = MS as u64;
         w.adjust_reserve(0);
         assert_eq!((w.budget, w.prime), (4 * MS, 177));
@@ -1611,12 +1868,12 @@ mod tests {
                     for (ppm, batches) in [(0, false), (250, false), (-250, false), (250, true)] {
                         eprintln!(
                             "{ms} {quantum} {offset}us {ppm}ppm batch={batches} {:?}",
-                            jitter_trial(ms, quantum, offset, ppm, batches, None)
+                            jitter_trial::<CH>(ms, quantum, offset, ppm, batches, None)
                         );
                         if ms == "4" {
                             eprintln!(
                                 "adaptive {quantum} {offset}us {ppm}ppm batch={batches} {:?}",
-                                jitter_trial(ms, quantum, offset, ppm, batches, Some("8"))
+                                jitter_trial::<CH>(ms, quantum, offset, ppm, batches, Some("8"))
                             );
                         }
                     }

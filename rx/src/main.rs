@@ -16,7 +16,7 @@ struct Args {
     /// Multicast group or local bind address (0.0.0.0 for unicast).
     #[arg(long, default_value = "239.16.0.16")]
     group: Ipv4Addr,
-    /// Only accept audio from the selected sender on both ports.
+    /// Only accept audio from the selected sender on all enabled ports.
     #[arg(long)]
     source: Option<Ipv4Addr>,
     /// Local interface IPv4 address for multicast membership.
@@ -28,6 +28,13 @@ struct Args {
     /// DriftOS paired 8-channel streams, 1 ms, second port = first + 2.
     #[arg(long)]
     split: bool,
+    /// Include the stereo master, post-FX return and headphones on port + 4.
+    #[arg(long, requires = "split", conflicts_with = "list_devices")]
+    buses: bool,
+    /// Monitor one stereo pair from the bus flow.
+    #[arg(long, requires_all = ["buses", "preview"], conflicts_with = "track",
+          value_parser = ["master", "fx", "phones"])]
+    bus: Option<String>,
     /// Capture all tracks as interleaved signed S32LE.
     #[arg(long, short)]
     output: Option<String>,
@@ -77,17 +84,24 @@ struct Args {
     multichannel: bool,
 }
 
-const BYTES_PER_FRAME: usize = net::CH * size_of::<i32>();
+const BYTES_PER_FRAME: usize = net::FULL * size_of::<i32>();
 
 fn write_capture(
     out: &mut impl Write,
     timeline: &mut net::Timeline,
     pcm: &mut [u8; net::MS * BYTES_PER_FRAME],
 ) -> io::Result<()> {
+    let extended = timeline.bus_counters().is_some();
+    let stride = if extended { net::FULL } else { net::CH } * size_of::<i32>();
+    let buses = timeline.take_buses();
     let mut encode = |index: usize, frame: &net::Frame| {
-        let start = index * BYTES_PER_FRAME;
-        let dest = &mut pcm[start..start + BYTES_PER_FRAME];
-        for (slot, &sample) in dest.chunks_exact_mut(size_of::<i32>()).zip(frame) {
+        let start = index * stride;
+        let dest = &mut pcm[start..start + stride];
+        let extra = buses.as_ref().map_or(&[0.0; net::BUS_CH], |b| &b[index]);
+        for (slot, &sample) in dest
+            .chunks_exact_mut(size_of::<i32>())
+            .zip(frame.iter().chain(extra))
+        {
             slot.copy_from_slice(&((sample * 2147483648.0) as i32).to_le_bytes());
         }
     };
@@ -98,13 +112,13 @@ fn write_capture(
         encode(0, &timeline.pop());
         1
     };
-    out.write_all(&pcm[..frames * BYTES_PER_FRAME])
+    out.write_all(&pcm[..frames * stride])
 }
 
 fn run_file(args: &Args, path: &str) -> io::Result<()> {
     let mut rx = net::listen(args)?;
     let mut out = BufWriter::with_capacity(128 * 1024, File::create(path)?);
-    let mut timeline = net::Timeline::new(args.split);
+    let mut timeline = net::Timeline::from_args(args);
     let mut pcm = [0; net::MS * BYTES_PER_FRAME];
     net::ready()?;
     let deadline = Instant::now() + Duration::from_secs(args.seconds.unwrap_or(25));
@@ -113,13 +127,14 @@ fn run_file(args: &Args, path: &str) -> io::Result<()> {
         // Commit complete pairs immediately. An SSRC change should never
         // throw away a whole reorder window of already assembled stems.
         while timeline.depth() > net::MS * args.latency_ms as usize
-            || args.split && timeline.complete(net::MS)
+            || args.split && timeline.complete(net::MS) && !timeline.wait_for_bus()
         {
             write_capture(&mut out, &mut timeline, &mut pcm)?;
         }
     }
     // A timed stop can land between the two sends for one timestamp.
-    if timeline.missing_half().is_some() {
+    if timeline.missing_half().is_some() || (timeline.complete(net::MS) && timeline.wait_for_bus())
+    {
         rx.recover(&mut timeline, 1_000)?;
     }
     while timeline.depth() > 0 {
@@ -129,6 +144,14 @@ fn run_file(args: &Args, path: &str) -> io::Result<()> {
     timeline.report();
     if timeline.packets[0] == 0 || args.split && timeline.packets[1] == 0 {
         return Err(io::Error::other("no audio on a required port"));
+    }
+    if timeline
+        .bus_counters()
+        .is_some_and(|(received, missing)| received == 0 || missing != 0)
+    {
+        return Err(io::Error::other(
+            "capture retained with missing stereo buses",
+        ));
     }
     if timeline.restarts != 0 || timeline.late != 0 || timeline.missing != 0 {
         return Err(io::Error::other("capture retained with discontinuities"));
@@ -142,11 +165,19 @@ fn main() -> io::Result<()> {
         return run_file(&args, path);
     }
     if args.null {
-        return live::run_null(&args);
+        return if args.buses {
+            live::run_null::<{ net::FULL }>(&args)
+        } else {
+            live::run_null::<{ net::CH }>(&args)
+        };
     }
     #[cfg(feature = "live")]
     {
-        live::run_live(&args)
+        if args.buses {
+            live::run_live::<{ net::FULL }>(&args)
+        } else {
+            live::run_live::<{ net::CH }>(&args)
+        }
     }
     #[cfg(not(feature = "live"))]
     Err(io::Error::other(

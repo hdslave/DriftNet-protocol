@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Describe DriftOS's two RTP flows. This utility does not synchronize a clock."""
+"""Describe DriftOS's RTP flows. This utility does not synchronize a clock."""
 import argparse
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
@@ -12,6 +12,7 @@ def main():
     parser.add_argument("--source", type=IPv4Address, required=True,
                         help="sender's Ethernet IPv4 address")
     parser.add_argument("--destination", type=IPv4Address, default="239.16.0.16")
+    parser.add_argument("--buses", action="store_true", help="include the optional six-channel bus flow")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--grandmaster", help="PTPv2 grandmaster EUI-64, only for a synchronized sender")
     parser.add_argument("--domain", type=int, help="PTPv2 domain, only with --grandmaster")
@@ -35,11 +36,11 @@ def main():
                  "a=mediaclk:direct=0"]
     args.out.mkdir(parents=True, exist_ok=True)
     session = time.time_ns()
-    for flow in range(2):
-        tracks = f"{flow*8+1:02d}-{flow*8+8:02d}"
+    for flow, width in enumerate((8, 8, 6) if args.buses else (8, 8)):
+        tracks = f"{flow*8+1:02d}-{flow*8+width:02d}"
         lines = ["v=0", f"o=- {session+flow} 1 IN IP4 {args.source}", f"s=SPante {tracks}",
                  f"c=IN IP4 {addr}", "t=0 0", f"m=audio {5004+2*flow} RTP/AVP 96",
-                 "a=rtpmap:96 L24/48000/8", "a=ptime:1", "a=sendonly", *clock]
+                 f"a=rtpmap:96 L24/48000/{width}", "a=ptime:1", "a=sendonly", *clock]
         path = args.out / f"spante-{tracks}.sdp"
         path.write_bytes(("\r\n".join(lines)+"\r\n").encode("ascii"))
         print(path)

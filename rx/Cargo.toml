@@ -3,7 +3,7 @@ name = "spante-rx"
 version = "0.3.4"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "SPante 16-track RTP L24 receiver for file capture and live monitoring"
+description = "SPante RTP L24 receiver for 16 tracks and optional stereo buses"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
