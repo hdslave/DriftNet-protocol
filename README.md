@@ -59,6 +59,11 @@ returns and the physical output level. The track mute and global mute apply.
 
 ## Routing
 
+With the split live receiver, add `--latency-ms 4 --max-latency-ms 8` to
+start at 4 ms and let underruns or late packets raise the reserve for the
+session. Each increase adds 1 ms, at most once per second. Omitting
+`--max-latency-ms` selects a fixed reserve.
+
 Append `--device "name substring"` to choose an output. The receiver uses its
 current sample rate and defaults to its current buffer size. Use an F32 device.
 With 16 or more outputs, tracks go to channels 1–16. With 2–15 outputs the first

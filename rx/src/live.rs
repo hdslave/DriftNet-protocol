@@ -19,6 +19,7 @@ struct Stats {
     frames: AtomicUsize,
     under: AtomicUsize,
     quantum: AtomicUsize,
+    prime: AtomicUsize,
     generation: AtomicUsize,
     drained_generation: AtomicUsize,
     next_callback_us: AtomicU64,
@@ -39,7 +40,6 @@ struct Output {
     ring: Consumer<(usize, Frame)>,
     stats: Arc<Stats>,
     generation: usize,
-    prime: usize,
     playing: bool,
     track: Option<usize>,
     preview: bool,
@@ -79,7 +79,8 @@ impl Output {
         let requested = if self.playing {
             frames
         } else {
-            let ready = available.saturating_sub(self.prime).min(frames);
+            let prime = self.stats.prime.load(Ordering::Relaxed);
+            let ready = available.saturating_sub(prime).min(frames);
             if ready == 0 {
                 dst.fill(0.0);
                 return;
@@ -162,6 +163,7 @@ impl Output {
 // the GUI pipe. If the GUI is slow, keep the peaks until the next free slot.
 struct Snapshot {
     counters: [u64; 11],
+    reserve_ms: Option<usize>,
     peaks: Frame,
 }
 
@@ -172,13 +174,16 @@ fn meters() -> Producer<Snapshot> {
         let stdout = io::stdout();
         loop {
             if let Ok(m) = rx.pop() {
-                let mut line = String::from("M1");
+                let mut line = String::from(if m.reserve_ms.is_some() { "M2" } else { "M1" });
                 use std::fmt::Write as _;
                 for value in m.counters {
                     let _ = write!(&mut line, " {value}");
                 }
                 for x in m.peaks {
                     let _ = write!(&mut line, " {x:.6}");
+                }
+                if let Some(ms) = m.reserve_ms {
+                    let _ = write!(&mut line, " {ms}");
                 }
                 if writeln!(stdout.lock(), "{line}").is_err() {
                     return;
@@ -193,6 +198,13 @@ fn meters() -> Producer<Snapshot> {
     tx
 }
 
+struct AdaptiveReserve {
+    max_ms: usize,
+    late: u64,
+    under: usize,
+    next_increase_us: u64,
+}
+
 struct Worker {
     start: Instant,
     ring: Producer<(usize, Frame)>,
@@ -202,6 +214,8 @@ struct Worker {
     input: [[f32; MS]; CH],
     output: Vec<Vec<f32>>,
     prime: usize,
+    adaptive: Option<AdaptiveReserve>,
+    rate: u32,
     device_ms: usize,
     budget: usize,
     missing_run: [u8; 2],
@@ -232,12 +246,30 @@ impl Worker {
         // The ring and callback count device frames. The reorder window
         // always counts 48 kHz network frames, even on a 44.1 kHz device.
         let device_ms = (rate / 1000) as usize;
+        let max_ms = args.max_latency_ms.unwrap_or(args.latency_ms);
+        if max_ms < args.latency_ms {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--max-latency-ms must be at least --latency-ms",
+            ));
+        }
         let prime = (args.latency_ms * rate).div_ceil(1000) as usize;
-        // Reserve room for the largest selectable device period as
-        // well as the audio held back across callbacks, even at low rates.
-        let capacity = (prime * 3).max(rate as usize / 20).max(prime + 2 * 1024);
+        let max_prime = (max_ms * rate).div_ceil(1000) as usize;
+        let adaptive = args.max_latency_ms.map(|max_ms| AdaptiveReserve {
+            max_ms: max_ms as usize,
+            late: 0,
+            under: 0,
+            next_increase_us: 0,
+        });
+        // Fit the largest requested reserve and two maximum device periods.
+        let capacity = (max_prime * 3)
+            .max(rate as usize / 20)
+            .max(max_prime + 2 * 1024);
         let (tx, rx) = RingBuffer::new(capacity);
-        let stats = Arc::new(Stats::default());
+        let stats = Arc::new(Stats {
+            prime: AtomicUsize::new(prime),
+            ..Stats::default()
+        });
         let start = Instant::now();
         let out = Output {
             start,
@@ -245,7 +277,6 @@ impl Worker {
             ring: rx,
             stats: stats.clone(),
             generation: 0,
-            prime,
             playing: false,
             track: args.track.map(|n| n as usize - 1),
             preview: args.preview,
@@ -260,6 +291,8 @@ impl Worker {
                 input: [[0.0; MS]; CH],
                 output,
                 prime,
+                adaptive,
+                rate,
                 device_ms,
                 budget: args.latency_ms as usize * MS,
                 missing_run: [0; 2],
@@ -300,11 +333,35 @@ impl Worker {
         self.pump_with(0, |_, _| Ok(()))
     }
 
+    fn adjust_reserve(&mut self, now_us: u64) {
+        let Some(adaptive) = &mut self.adaptive else {
+            return;
+        };
+        let ms = self.budget / MS;
+        if ms >= adaptive.max_ms {
+            return;
+        }
+        let under = self.stats.under.load(Ordering::Acquire);
+        let interrupted = adaptive.late != self.timeline.late || adaptive.under != under;
+        adaptive.late = self.timeline.late;
+        adaptive.under = under;
+        if !interrupted || now_us < adaptive.next_increase_us {
+            return;
+        }
+        // Settle before reacting to another fault. Keep the new target
+        // for the session so audio never has to skip ahead to shrink it.
+        adaptive.next_increase_us = now_us + 1_000_000;
+        self.budget += MS;
+        self.prime = ((ms + 1) * self.rate as usize).div_ceil(1000);
+        self.stats.prime.store(self.prime, Ordering::Relaxed);
+    }
+
     fn pump_with(
         &mut self,
         now_us: u64,
         mut retry: impl FnMut(&mut net::Timeline, u64) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.adjust_reserve(now_us);
         let mut retried = false;
         let mut drained = false;
         while self.timeline.depth() >= MS {
@@ -490,6 +547,7 @@ impl Worker {
         if tx
             .push(Snapshot {
                 counters,
+                reserve_ms: self.adaptive.as_ref().map(|_| self.budget / MS),
                 peaks: self.peaks,
             })
             .is_ok()
@@ -826,7 +884,7 @@ mod tests {
         for frame in [one, [0.125; CH], [1.0; CH], [-1.0; CH], [0.0; CH], one] {
             worker.ring.push((0, frame)).unwrap();
         }
-        for _ in 0..out.prime {
+        for _ in 0..out.stats.prime.load(Ordering::Relaxed) {
             worker.ring.push((0, [0.0; CH])).unwrap();
         }
         let mut stereo = [f32::NAN; 10];
@@ -848,16 +906,17 @@ mod tests {
     fn preview_clears_startup_and_underrun_padding() {
         let args = Args::parse_from(["spante-rx", "--split", "--live", "--preview"]);
         let (mut worker, mut out) = Worker::new(&args, RATE).unwrap();
-        for _ in 0..=out.prime {
+        let prime = out.stats.prime.load(Ordering::Relaxed);
+        for _ in 0..=prime {
             worker.ring.push((0, [0.125; CH])).unwrap();
         }
         let mut first = [f32::NAN; 6];
         out.drain(&mut first, 2);
         assert_eq!(first, [0.0, 0.0, 0.0, 0.0, 0.5, 0.5]);
-        let mut last = vec![f32::NAN; (out.prime + 1) * 2];
+        let mut last = vec![f32::NAN; (prime + 1) * 2];
         out.drain(&mut last, 2);
-        assert!(last[..out.prime * 2].iter().all(|&x| x == 0.5));
-        assert_eq!(last[out.prime * 2..], [0.0; 2]);
+        assert!(last[..prime * 2].iter().all(|&x| x == 0.5));
+        assert_eq!(last[prime * 2..], [0.0; 2]);
         assert_eq!(worker.stats.under.load(Ordering::Relaxed), 1);
     }
 
@@ -1388,12 +1447,26 @@ mod tests {
         }
     }
 
+    type JitterResult = (usize, u64, u64, u64, usize);
+
     // Two separately delayed packets per millisecond, including a sequence wrap.
     // Count partial output blocks as well as short or missing network input.
-    fn jitter_trial(ms: &str, quantum: usize, stagger: u32) -> (usize, u64, u64, u64, usize) {
-        let (mut w, mut out) = pair(RATE, ms);
+    fn jitter_trial(
+        ms: &str,
+        quantum: usize,
+        stagger: u32,
+        ppm: i64,
+        batches: bool,
+        max_ms: Option<&str>,
+    ) -> (JitterResult, usize) {
+        let mut args = vec!["spante-rx", "--split", "--null", "--latency-ms", ms];
+        if let Some(max_ms) = max_ms {
+            args.extend(["--max-latency-ms", max_ms]);
+        }
+        let (mut w, mut out) = Worker::new(&Args::parse_from(args), RATE).unwrap();
         let mut events = Vec::new();
-        for n in 0..66_000u32 {
+        // Keep transmitting beyond the last callback even with a slower clock.
+        for n in 0..67_010u32 {
             for f in 0..2usize {
                 let delay = match (n + f as u32) % 3000 {
                     0 | 1 => 3100,
@@ -1403,19 +1476,33 @@ mod tests {
                     1500 if f == 1 => 3100,
                     _ => (n * 43 + f as u32 * 7) % 150,
                 };
-                events.push((n * 1000 + stagger * f as u32 + delay, f, n));
+                let arrival = n * 1000 + stagger * f as u32 + delay;
+                // A receiver scheduling delay can make several datagrams
+                // available to the worker on the same wake.
+                let wake = if batches && (arrival / 1000) % 3000 < 4 {
+                    (arrival / 3_000_000) * 3_000_000 + 4000
+                } else {
+                    arrival
+                };
+                events.push((wake, f, n));
             }
         }
         events.sort_unstable();
         let mut next = 0;
         let mut bad = 0;
         let mut buf = vec![0.0; quantum * CH];
-        for callback in 0..66 * 48000 / quantum {
-            let now = (callback * quantum) as u64 * 1_000_000 / 48000;
+        for callback in 0..67 * 48000 / quantum {
+            let now = (callback * quantum) as u64 * 1_000_000_000_000
+                / (48000 * (1_000_000 + ppm) as u64);
             while next < events.len() && u64::from(events[next].0) <= now {
                 let (ts, flow, n) = events[next];
                 net::test_packet(&mut w.timeline, flow, n);
                 next += 1;
+                while next < events.len() && events[next].0 == ts {
+                    let (_, f, index) = events[next];
+                    net::test_packet(&mut w.timeline, f, index);
+                    next += 1;
+                }
                 w.pump_with(u64::from(ts), |q, wait| {
                     while let Some(&(arrival, f, index)) = events.get(next) {
                         if q.complete(MS) || u64::from(arrival) > (u64::from(ts) + wait).min(now) {
@@ -1439,11 +1526,14 @@ mod tests {
             }
         }
         (
-            w.stats.under.load(Ordering::Relaxed),
-            w.timeline.late,
-            w.timeline.missing,
-            w.overflow,
-            bad,
+            (
+                w.stats.under.load(Ordering::Relaxed),
+                w.timeline.late,
+                w.timeline.missing,
+                w.overflow,
+                bad,
+            ),
+            w.budget / MS,
         )
     }
 
@@ -1453,7 +1543,7 @@ mod tests {
             for ms in ["4", "5"] {
                 for offset in [0, 500] {
                     assert_eq!(
-                        jitter_trial(ms, quantum, offset),
+                        jitter_trial(ms, quantum, offset, 0, false, None).0,
                         (0, 0, 0, 0, 0),
                         "{ms} ms, {quantum} frames, {offset} us stagger"
                     );
@@ -1463,16 +1553,73 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_reserve_absorbs_repeated_bursts() {
+        for quantum in [64, 128] {
+            for stagger in [0, 500] {
+                assert_eq!(
+                    jitter_trial("4", quantum, stagger, 0, false, Some("8")),
+                    ((0, 0, 0, 0, 0), 4),
+                );
+                let ((under, late, missing, overflow, bad), reserve) =
+                    jitter_trial("4", quantum, stagger, 250, true, Some("8"));
+                assert_eq!(reserve, 6, "{quantum} frames, {stagger} us stagger");
+                assert!(under <= 2 && late <= 1 && missing <= MS as u64 && bad <= 6);
+                assert_eq!(overflow, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_reserve_is_bounded_and_ignores_packet_loss_without_late_arrivals() {
+        let args = Args::parse_from([
+            "spante-rx",
+            "--split",
+            "--null",
+            "--latency-ms",
+            "4",
+            "--max-latency-ms",
+            "6",
+        ]);
+        let (mut w, out) = Worker::new(&args, 44_100).unwrap();
+        w.timeline.missing = MS as u64;
+        w.adjust_reserve(0);
+        assert_eq!((w.budget, w.prime), (4 * MS, 177));
+
+        w.timeline.late = 1;
+        w.adjust_reserve(10);
+        assert_eq!((w.budget, w.prime), (5 * MS, 221));
+        w.timeline.late = 2;
+        w.adjust_reserve(11);
+        w.adjust_reserve(2_000_000);
+        assert_eq!(w.budget, 5 * MS);
+
+        w.stats.under.store(1, Ordering::Release);
+        w.adjust_reserve(3_000_000);
+        w.stats.under.store(2, Ordering::Release);
+        w.adjust_reserve(4_000_000);
+        assert_eq!((w.budget, w.prime), (6 * MS, 265));
+        assert_eq!(out.stats.prime.load(Ordering::Relaxed), 265);
+    }
+
+    #[test]
     #[ignore = "prints a timing sweep, including deliberately undersized buffers"]
     fn jitter_sweep() {
         eprintln!("ms frames (underruns, late, missing flow frames, overflows, bad output blocks)");
         for quantum in [64, 128] {
             for ms in ["2", "3", "4", "5"] {
                 for offset in [0, 500] {
-                    eprintln!(
-                        "{ms} {quantum} {offset}us {:?}",
-                        jitter_trial(ms, quantum, offset)
-                    );
+                    for (ppm, batches) in [(0, false), (250, false), (-250, false), (250, true)] {
+                        eprintln!(
+                            "{ms} {quantum} {offset}us {ppm}ppm batch={batches} {:?}",
+                            jitter_trial(ms, quantum, offset, ppm, batches, None)
+                        );
+                        if ms == "4" {
+                            eprintln!(
+                                "adaptive {quantum} {offset}us {ppm}ppm batch={batches} {:?}",
+                                jitter_trial(ms, quantum, offset, ppm, batches, Some("8"))
+                            );
+                        }
+                    }
                 }
             }
         }

@@ -62,6 +62,10 @@ struct Args {
     /// Receive buffer budget in ms, including the reorder window.
     #[arg(long,default_value_t=5,value_parser=clap::value_parser!(u32).range(2..=100))]
     latency_ms: u32,
+    /// Increase the live reserve in 1 ms steps after a late packet or underrun, up to this limit.
+    #[arg(long, requires = "split", conflicts_with_all = ["output", "list_devices"],
+          value_parser = clap::value_parser!(u32).range(3..=100))]
+    max_latency_ms: Option<u32>,
     /// Monitor one mono track on both stereo outputs (1-16).
     #[arg(long,requires="live",value_parser=clap::value_parser!(u8).range(1..=16))]
     track: Option<u8>,
