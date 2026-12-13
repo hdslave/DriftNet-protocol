@@ -78,11 +78,12 @@ intact. The controller checks for a sustained outage after 64 consecutive
 failed sends. A successful send clears that condition.
 
 The receiver polls both ports together. Packets are placed by timestamp.
-At the reorder limit the network worker can wait up to 250 µs for a
-missing half. If the newest pair has only its early packet, the worker
-allows another 500 µs for the trailing flow. It leaves 250 µs for conversion
-before the predicted callback that needs the samples. It can count one
-extra callback only when the ring already holds enough frames to cover it.
+At the reorder limit the network worker can wait for either or both missing
+packets when the queued audio leaves enough time. It waits at most 1.25 ms,
+or 1.75 ms if the newest pair still awaits its staggered second packet.
+It leaves 250 µs for conversion before the predicted callback that needs
+the samples. It can count one extra callback only when the ring already
+holds enough frames to cover it. Complete pairs still go straight to playout.
 No waiting happens in the callback. The controller accounts for sampling
 the queue just before each 1 ms push, targeting the requested reserve
 after a callback. At startup the first available frames can occupy the end

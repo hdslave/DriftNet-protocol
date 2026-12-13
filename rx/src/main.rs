@@ -98,8 +98,8 @@ fn run_file(args: &Args, path: &str) -> io::Result<()> {
         }
     }
     // A timed stop can land between the two sends for one timestamp.
-    if let Some(flow) = timeline.missing_half() {
-        rx.recover(&mut timeline, flow, 1_000)?;
+    if timeline.missing_half().is_some() {
+        rx.recover(&mut timeline, 1_000)?;
     }
     while timeline.depth() > 0 {
         write(timeline.pop())?;

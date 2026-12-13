@@ -93,36 +93,52 @@ impl Receiver {
         }
     }
 
-    // Only a single missing half at the edge of its playout window gets
-    // this last chance. Darwin poll rounds timeouts to whole milliseconds.
+    // Wait only on the ports still needed for the front pair. Darwin poll
+    // rounds timeouts to whole milliseconds, so use select for this deadline.
     #[cfg(unix)]
-    pub fn recover(&mut self, timeline: &mut Timeline, flow: usize, us: u64) -> io::Result<()> {
+    pub fn recover(&mut self, timeline: &mut Timeline, us: u64) -> io::Result<()> {
         use rustix::event::{fd_set_insert, fd_set_num_elements, select, FdSetElement};
         use std::os::fd::AsRawFd;
 
-        let fd = self.sockets[flow].as_raw_fd();
+        let [lower, upper] = self.sockets.as_slice() else {
+            return Ok(());
+        };
+        let fds = [lower.as_raw_fd(), upper.as_raw_fd()];
+        let bound = fds[0].max(fds[1]) + 1;
         let mut set = [FdSetElement::default(); 32];
-        if fd_set_num_elements(1, fd + 1) > set.len() {
+        if fd_set_num_elements(1, bound) > set.len() {
             return Ok(());
         }
         let end = Instant::now() + Duration::from_micros(us);
+        let session = timeline.restarts;
         for _ in 0..8 {
             let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() || timeline.missing_half() != Some(flow) {
+            if left.is_zero() || timeline.restarts != session || timeline.complete(MS) {
                 break;
             }
             let timeout = Timespec {
-                tv_sec: 0,
+                tv_sec: left.as_secs() as i64,
                 tv_nsec: left.subsec_nanos().into(),
             };
-            fd_set_insert(&mut set, fd);
+            set.fill(FdSetElement::default());
+            let missing = timeline.missing_half();
+            for (flow, &fd) in fds.iter().enumerate() {
+                if missing.is_none_or(|needed| needed == flow) {
+                    fd_set_insert(&mut set, fd);
+                }
+            }
             // SAFETY: the set contains only the open socket held by self
             // and has space for every descriptor through fd.
-            match unsafe { select(fd + 1, Some(&mut set), None, None, Some(&timeout)) } {
+            match unsafe { select(bound, Some(&mut set), None, None, Some(&timeout)) } {
                 Ok(0) | Err(rustix::io::Errno::INTR) => break,
                 Err(e) => return Err(e.into()),
                 Ok(_) => {
-                    self.read_port(flow, timeline)?;
+                    if let Some(flow) = missing {
+                        self.read_port(flow, timeline)?;
+                    } else {
+                        self.read_port(0, timeline)?;
+                        self.read_port(1, timeline)?;
+                    }
                 }
             }
         }
@@ -130,8 +146,17 @@ impl Receiver {
     }
 
     #[cfg(not(unix))]
-    pub fn recover(&mut self, timeline: &mut Timeline, flow: usize, _us: u64) -> io::Result<()> {
-        self.read_port(flow, timeline).map(|_| ())
+    pub fn recover(&mut self, timeline: &mut Timeline, _us: u64) -> io::Result<()> {
+        if self.sockets.len() != 2 {
+            return Ok(());
+        }
+        if let Some(flow) = timeline.missing_half() {
+            self.read_port(flow, timeline)?;
+        } else {
+            self.read_port(0, timeline)?;
+            self.read_port(1, timeline)?;
+        }
+        Ok(())
     }
 
     // A scheduling stall can leave a burst queued on both ports. Drain
@@ -301,6 +326,10 @@ impl Timeline {
                 max: 0,
             },
         }
+    }
+
+    pub fn split(&self) -> bool {
+        self.split
     }
 
     pub fn depth(&self) -> usize {
@@ -640,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn delayed_half_is_recovered_from_the_correct_udp_socket() {
+    fn delayed_packets_are_recovered_from_either_udp_socket() {
         let sockets: Vec<_> = (0..2)
             .map(|_| {
                 let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -667,7 +696,31 @@ mod tests {
         packet[12] = 32;
         tx.send_to(&packet, rx.sockets[1].local_addr().unwrap())
             .unwrap();
-        rx.recover(&mut q, 1, 10_000).unwrap();
+        rx.recover(&mut q, 10_000).unwrap();
+        assert!(q.complete(MS));
+        let x = q.pop();
+        assert_eq!((x[0], x[8]), (0.125, 0.25));
+        assert_eq!(q.missing, 0);
+
+        for _ in 1..MS {
+            q.pop();
+        }
+        // The next pair is entirely missing while a newer one sits in the queue.
+        send(&mut q, 0, 0, 2, 2 * MS as u32, 48);
+        send(&mut q, 1, 0, 2, 2 * MS as u32, 64);
+        assert_eq!(q.depth(), 2 * MS);
+        assert_eq!(q.missing_half(), None);
+        assert!(!q.complete(MS));
+        packet[2..4].copy_from_slice(&1u16.to_be_bytes());
+        packet[4..8].copy_from_slice(&(MS as u32).to_be_bytes());
+        // Use the current sources for this gap. Each socket must deliver
+        // its own half before recovery can finish.
+        for (flow, level) in [16, 32].into_iter().enumerate() {
+            packet[12] = level;
+            tx.send_to(&packet, rx.sockets[flow].local_addr().unwrap())
+                .unwrap();
+        }
+        rx.recover(&mut q, 10_000).unwrap();
         assert!(q.complete(MS));
         let x = q.pop();
         assert_eq!((x[0], x[8]), (0.125, 0.25));

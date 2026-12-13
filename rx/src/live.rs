@@ -298,13 +298,13 @@ impl Worker {
 
     #[cfg(test)]
     fn pump(&mut self) -> io::Result<()> {
-        self.pump_with(0, |_, _, _| Ok(()))
+        self.pump_with(0, |_, _| Ok(()))
     }
 
     fn pump_with(
         &mut self,
         now_us: u64,
-        mut retry: impl FnMut(&mut net::Timeline, usize, u64) -> io::Result<()>,
+        mut retry: impl FnMut(&mut net::Timeline, u64) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut retried = false;
         let mut drained = false;
@@ -325,36 +325,34 @@ impl Worker {
                 if self.timeline.depth() < budget {
                     break;
                 }
-                // N packets span N-1 ms. Allow a late half a fraction of the
-                // final millisecond only if there is still time before output.
-                // Never delay a healthy pair, a full gap or both ports.
-                if !absent && !retried && self.timeline.depth() == self.budget {
-                    if let Some(flow) = self.timeline.missing_half() {
-                        let next = self.stats.next_callback_us.load(Ordering::Relaxed);
-                        // A callback already covered by the ring does not
-                        // need this packet yet. Count at most one extra
-                        // cycle and leave 250 us to convert before playout.
-                        let quantum = self.stats.quantum.load(Ordering::Relaxed);
-                        let fill = self.ring.buffer().capacity() - self.ring.slots();
-                        let covered = if fill >= quantum {
-                            (quantum as f64 * 1e6 / (self.base * f64::from(RATE))) as u64
-                        } else {
-                            0
-                        };
-                        // The leading flow can open the last tick 500 us
-                        // before the trailing flow normally arrives.
-                        let early = flow == 1 && self.timeline.early_tail();
-                        let limit = if early { 750 } else { 250 };
-                        let spare = (next + covered).saturating_sub(now_us + 250).min(limit);
-                        if spare > 0 {
-                            retried = true;
-                            let old = self.timeline.restarts;
-                            retry(&mut self.timeline, flow, spare)?;
-                            if self.timeline.restarts != old {
-                                self.reset();
-                                drained = false;
-                                continue;
-                            }
+                // Future packets can arrive early while the oldest pair is
+                // still on its way. Borrow time only from callbacks already
+                // covered by the ring, without extending the reserve.
+                if self.timeline.split() && !absent && !retried && self.timeline.depth() == budget {
+                    let next = self.stats.next_callback_us.load(Ordering::Relaxed);
+                    let quantum = self.stats.quantum.load(Ordering::Relaxed);
+                    let fill = self.ring.buffer().capacity() - self.ring.slots();
+                    let current =
+                        self.stats.drained_generation.load(Ordering::Acquire) == self.generation;
+                    let covered = if current && fill >= quantum {
+                        (quantum as f64 * 1e6 / (self.base * f64::from(RATE))) as u64
+                    } else {
+                        0
+                    };
+                    let limit = if self.timeline.early_tail() {
+                        1750
+                    } else {
+                        1250
+                    };
+                    let spare = (next + covered).saturating_sub(now_us + 250).min(limit);
+                    if spare > 0 {
+                        retried = true;
+                        let old = self.timeline.restarts;
+                        retry(&mut self.timeline, spare)?;
+                        if self.timeline.restarts != old {
+                            self.reset();
+                            drained = false;
+                            continue;
                         }
                     }
                 }
@@ -541,8 +539,8 @@ impl Worker {
             if self.timeline.restarts != old {
                 self.reset();
             }
-            self.pump_with(self.start.elapsed().as_micros() as u64, |q, f, us| {
-                rx.recover(q, f, us)
+            self.pump_with(self.start.elapsed().as_micros() as u64, |q, us| {
+                rx.recover(q, us)
             })?;
             if let Some(tx) = monitor.as_mut() {
                 if report.elapsed() >= Duration::from_millis(50) {
@@ -1093,7 +1091,7 @@ mod tests {
                 for flow in 0..2 {
                     net::test_packet(&mut w.timeline, flow, n);
                 }
-                w.pump_with(u64::from(n) * 1000, |_, _, _| Ok(())).unwrap();
+                w.pump_with(u64::from(n) * 1000, |_, _| Ok(())).unwrap();
                 assert_eq!(w.overflow, 0, "packet {n}, quantum {quantum}");
                 due += MS;
                 // Model a timer that wakes late, then catches up without
@@ -1119,7 +1117,7 @@ mod tests {
                 for flow in 0..2 {
                     net::test_packet(&mut w.timeline, flow, n);
                 }
-                w.pump_with(u64::from(n) * 1000, |_, _, _| Ok(())).unwrap();
+                w.pump_with(u64::from(n) * 1000, |_, _| Ok(())).unwrap();
             }
             assert_eq!(w.overflow, 0);
             // The device resumes at normal speed without catching up.
@@ -1128,7 +1126,7 @@ mod tests {
                 for flow in 0..2 {
                     net::test_packet(&mut w.timeline, flow, n);
                 }
-                w.pump_with(u64::from(n) * 1000, |_, _, _| Ok(())).unwrap();
+                w.pump_with(u64::from(n) * 1000, |_, _| Ok(())).unwrap();
                 due += MS;
                 while due >= quantum {
                     due -= quantum;
@@ -1163,7 +1161,7 @@ mod tests {
                                 continue;
                             }
                             net::test_packet(&mut w.timeline, f, n);
-                            w.pump_with(u64::from(n) * 1000, |_, _, _| Ok(())).unwrap();
+                            w.pump_with(u64::from(n) * 1000, |_, _| Ok(())).unwrap();
                         }
                     }
                     due += MS;
@@ -1200,7 +1198,7 @@ mod tests {
             for flow in 0..2 {
                 net::test_packet(&mut w.timeline, flow, n);
             }
-            w.pump_with(u64::from(n) * 1000, |_, _, _| Ok(())).unwrap();
+            w.pump_with(u64::from(n) * 1000, |_, _| Ok(())).unwrap();
             if n < 20 {
                 out.drain_at(&mut audio, CH, u64::from(n) * 1000);
             }
@@ -1264,11 +1262,11 @@ mod tests {
                     for n in 0..2500 {
                         let now = u64::from(n) * 1000;
                         net::test_packet(&mut w.timeline, 1 - delayed, n);
-                        w.pump_with(now, |_, _, _| Ok(())).unwrap();
+                        w.pump_with(now, |_, _| Ok(())).unwrap();
                         if n < 400 || n >= 1000 + delay {
                             let stamp = if n < 400 { n } else { n - delay };
                             net::test_packet(&mut w.timeline, delayed, stamp);
-                            w.pump_with(now + 200, |_, _, _| Ok(())).unwrap();
+                            w.pump_with(now + 200, |_, _| Ok(())).unwrap();
                         }
                         due += MS;
                         while due >= quantum {
@@ -1312,9 +1310,9 @@ mod tests {
                     }
                     net::test_packet(&mut worker.timeline, flow, n);
                     worker
-                        .pump_with(u64::from(n) * 1000, |_, f, us| {
-                            assert_eq!(f, 1);
-                            assert!(us <= 750);
+                        .pump_with(u64::from(n) * 1000, |q, us| {
+                            assert_eq!(q.missing_half(), Some(1));
+                            assert!(us <= 1750);
                             Ok(())
                         })
                         .unwrap();
@@ -1365,9 +1363,9 @@ mod tests {
                 let (ts, flow, n) = events[next];
                 net::test_packet(&mut w.timeline, flow, n);
                 next += 1;
-                w.pump_with(u64::from(ts), |q, port, wait| {
+                w.pump_with(u64::from(ts), |q, wait| {
                     while let Some(&(arrival, f, index)) = events.get(next) {
-                        if f != port || u64::from(arrival) > (u64::from(ts) + wait).min(now) {
+                        if q.complete(MS) || u64::from(arrival) > (u64::from(ts) + wait).min(now) {
                             break;
                         }
                         net::test_packet(q, f, index);
