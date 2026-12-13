@@ -199,7 +199,7 @@ struct Worker {
     stats: Arc<Stats>,
     timeline: net::Timeline,
     asrc: SincFixedIn<f32>,
-    input: Vec<Vec<f32>>,
+    input: [[f32; MS]; CH],
     output: Vec<Vec<f32>>,
     prime: usize,
     device_ms: usize,
@@ -228,7 +228,6 @@ impl Worker {
             window: WindowFunction::BlackmanHarris2,
         };
         let asrc = SincFixedIn::new(base, 1.01, params, MS, CH).map_err(io::Error::other)?;
-        let input = asrc.input_buffer_allocate(true);
         let output = asrc.output_buffer_allocate(true);
         // The ring and callback count device frames. The reorder window
         // always counts 48 kHz network frames, even on a 44.1 kHz device.
@@ -258,7 +257,7 @@ impl Worker {
                 stats,
                 timeline: net::Timeline::new(args.split),
                 asrc,
-                input,
+                input: [[0.0; MS]; CH],
                 output,
                 prime,
                 device_ms,
@@ -381,12 +380,14 @@ impl Worker {
                     0
                 };
             }
-            for i in 0..MS {
-                for (c, x) in self.timeline.pop().into_iter().enumerate() {
-                    self.input[c][i] = x;
-                    self.peaks[c] = self.peaks[c].max(x.abs());
+            self.timeline.pop_ms(|i, samples| {
+                for ((plane, peak), &sample) in
+                    self.input.iter_mut().zip(&mut self.peaks).zip(samples)
+                {
+                    plane[i] = sample;
+                    *peak = peak.max(sample.abs());
                 }
-            }
+            });
             // Track the queue actually consumed by the soundcard. The pre-push
             // fill oscillates by one device callback about its mean.
             let pending = self.stats.drained_generation.load(Ordering::Acquire) != self.generation;

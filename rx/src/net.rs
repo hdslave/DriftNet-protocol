@@ -67,12 +67,14 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    // Return whether the socket advanced, even when the datagram was
+    // filtered out. A valid packet may already be queued behind it.
     fn read_port(&mut self, flow: usize, timeline: &mut Timeline) -> io::Result<bool> {
         match self.sockets[flow].recv_from(&mut self.buf) {
             Ok((len, addr)) => {
                 self.next = (flow + 1) % self.sockets.len();
                 if self.source.is_some_and(|ip| addr.ip() != ip) {
-                    return Ok(false);
+                    return Ok(true);
                 }
                 timeline.insert(Datagram {
                     flow,
@@ -506,26 +508,63 @@ impl Timeline {
         if end > self.frames.len() {
             self.frames.resize_with(end, Slot::default);
         }
-        let mut fresh = false;
-        for (i, raw) in b[12..].chunks_exact(width * 3).enumerate() {
-            let index = offset + i as i32;
-            if index < 0 {
-                continue;
-            }
-            let slot = &mut self.frames[index as usize];
-            if slot.mask & (1 << f) != 0 {
-                continue;
-            }
-            slot.mask |= 1 << f;
-            fresh = true;
-            for (c, s) in raw.chunks_exact(3).enumerate() {
-                let sample = i32::from_be_bytes([s[0], s[1], s[2], 0]);
-                slot.samples[f * width + c] = sample as f32 / 2147483648.0;
-            }
-        }
+        let range = offset.max(0) as usize..end;
+        let overlap = offset.min(0).unsigned_abs() as usize;
+        let payload = &b[12 + overlap * width * 3..];
+        let fresh = if self.split {
+            self.decode::<8>(range, f, payload)
+        } else {
+            self.decode::<CH>(range, f, payload)
+        };
         if !fresh {
             self.duplicates += 1;
         }
+    }
+
+    // Iterate the destination window directly. Each supported packet layout
+    // has a fixed channel count, even when the legacy packet size varies.
+    fn decode<const WIDTH: usize>(
+        &mut self,
+        range: std::ops::Range<usize>,
+        flow: usize,
+        payload: &[u8],
+    ) -> bool {
+        let bit = 1 << flow;
+        let channels = flow * WIDTH..(flow + 1) * WIDTH;
+        let mut fresh = false;
+        for (slot, raw) in self
+            .frames
+            .range_mut(range)
+            .zip(payload.chunks_exact(WIDTH * 3))
+        {
+            if slot.mask & bit != 0 {
+                continue;
+            }
+            slot.mask |= bit;
+            fresh = true;
+            for (out, s) in slot.samples[channels.clone()]
+                .iter_mut()
+                .zip(raw.chunks_exact(3))
+            {
+                let sample = i32::from_be_bytes([s[0], s[1], s[2], 0]);
+                *out = sample as f32 / 2147483648.0;
+            }
+        }
+        fresh
+    }
+
+    // Live playout has a fixed one-millisecond input block. Commit the
+    // cursor and counters once for the entire block.
+    pub fn pop_ms(&mut self, mut consume: impl FnMut(usize, &Frame)) {
+        let flows = if self.split { 2 } else { 1 };
+        let mut arrived = 0;
+        for (i, slot) in self.frames.drain(..MS).enumerate() {
+            arrived += u64::from(slot.mask.count_ones());
+            consume(i, &slot.samples);
+        }
+        self.missing += flows * MS as u64 - arrived;
+        self.cursor = self.cursor.map(|c| c.wrapping_add(MS as u32));
+        self.played = true;
     }
 
     pub fn pop(&mut self) -> Frame {
@@ -645,10 +684,14 @@ mod tests {
     }
 
     #[test]
-    fn foreign_audio_cannot_prime_or_reset_either_flow() {
+    fn foreign_audio_is_drained_without_priming_or_resetting_either_flow() {
         let mut rx = Receiver {
             sockets: (0..2)
-                .map(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+                .map(|_| {
+                    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                    socket.set_nonblocking(true).unwrap();
+                    socket
+                })
                 .collect(),
             source: Some(Ipv4Addr::new(192, 0, 2, 1)),
             next: 0,
@@ -659,13 +702,22 @@ mod tests {
         let mut packet = [0u8; 12 + MS * 8 * 3];
         packet[0] = 128;
         packet[1] = 96;
-        for flow in 0..2 {
-            tx.send_to(&packet, rx.sockets[flow].local_addr().unwrap())
-                .unwrap();
-            assert!(!rx.read_port(flow, &mut q).unwrap());
+        for _ in 0..2 {
+            for socket in &rx.sockets {
+                tx.send_to(&packet, socket.local_addr().unwrap()).unwrap();
+            }
         }
+        rx.receive(&mut q).unwrap();
         assert_eq!(q.packets, [0, 0]);
         assert_eq!(q.depth(), 0);
+        // The first rejected datagram must not stop the bounded drain and
+        // leave later packets waiting for another playout tick.
+        for socket in &rx.sockets {
+            assert_eq!(
+                socket.recv_from(&mut packet).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
     }
 
     #[test]
@@ -757,6 +809,32 @@ mod tests {
         }
         send(&mut q, 0, 1, 1, 48, 0x40);
         assert_eq!((q.depth(), q.late, q.missing), (0, 1, 48));
+    }
+
+    #[test]
+    fn legacy_packet_overlap_keeps_original_samples_and_decodes_the_new_tail() {
+        let mut q = Timeline::new(false);
+        let mut packet = [0; 12 + 6 * CH * 3];
+        packet[0] = 128;
+        packet[1] = 96;
+        for (timestamp, level) in [(100u32, 16), (102, 32)] {
+            packet[4..8].copy_from_slice(&timestamp.to_be_bytes());
+            for sample in packet[12..].chunks_exact_mut(3) {
+                sample[0] = level;
+            }
+            inject(&mut q, 0, &packet);
+            if timestamp == 100 {
+                for _ in 0..4 {
+                    assert_eq!(q.pop(), [0.125; CH]);
+                }
+            }
+        }
+        assert_eq!(q.depth(), 4);
+        assert_eq!(q.pop(), [0.125; CH]);
+        assert_eq!(q.pop(), [0.125; CH]);
+        assert_eq!(q.pop(), [0.25; CH]);
+        assert_eq!(q.pop(), [0.25; CH]);
+        assert_eq!((q.late, q.missing, q.duplicates), (1, 0, 0));
     }
 
     #[test]

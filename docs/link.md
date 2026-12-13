@@ -78,6 +78,8 @@ intact. The controller checks for a sustained outage after 64 consecutive
 failed sends. A successful send clears that condition.
 
 The receiver polls both ports together. Packets are placed by timestamp.
+In Auto, packets from other senders are discarded without ending the
+bounded socket drain. Live playout advances the timeline in one-millisecond blocks.
 At the reorder limit the network worker can wait for either or both missing
 packets when the queued audio leaves enough time. It waits at most 1.25 ms,
 or 1.75 ms if the newest pair still awaits its staggered second packet.
