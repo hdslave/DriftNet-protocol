@@ -12,6 +12,9 @@ pub const MS: usize = 48;
 pub type Frame = [f32; CH];
 const MAX_DEPTH: usize = MS * 110;
 const SOURCE_GUARD: Duration = Duration::from_millis(100);
+const RESTART_QUIET: Duration = Duration::from_millis(8);
+const RESTART_PAIR_WINDOW: Duration = Duration::from_millis(4);
+const PAIRED_PACKET_SIZE: usize = 12 + 3 * (CH / 2) * MS;
 
 pub struct Datagram<'a> {
     flow: usize,
@@ -250,6 +253,75 @@ struct Source {
     last_late_ts: Option<u32>,
 }
 
+struct RestartPacket {
+    bytes: [u8; PAIRED_PACKET_SIZE],
+    arrival: Instant,
+    timestamp: u32,
+    ssrc: u32,
+    sequence: u16,
+}
+
+struct RestartPair {
+    arrival: Instant,
+    timestamp: u32,
+    sources: [u32; 2],
+    sequences: [u16; 2],
+}
+
+// Only used after both old flows have gone quiet and a new source appears
+// without a start marker. Keep one candidate datagram per port.
+#[derive(Default)]
+struct RestartProbe {
+    packets: [Option<RestartPacket>; 2],
+    previous: Option<RestartPair>,
+}
+
+impl RestartProbe {
+    fn observe(
+        &mut self,
+        d: &Datagram,
+        timestamp: u32,
+        ssrc: u32,
+        sequence: u16,
+    ) -> Option<[RestartPacket; 2]> {
+        self.packets[d.flow] = Some(RestartPacket {
+            bytes: d.bytes.try_into().ok()?,
+            arrival: d.arrival,
+            timestamp,
+            ssrc,
+            sequence,
+        });
+        let [Some(lower), Some(upper)] = self.packets.each_ref() else {
+            return None;
+        };
+        if lower.timestamp != upper.timestamp
+            || lower.ssrc == upper.ssrc
+            || lower.arrival.max(upper.arrival) - lower.arrival.min(upper.arrival)
+                > RESTART_PAIR_WINDOW
+        {
+            return None;
+        }
+        let pair = RestartPair {
+            arrival: lower.arrival.max(upper.arrival),
+            timestamp,
+            sources: [lower.ssrc, upper.ssrc],
+            sequences: [lower.sequence, upper.sequence],
+        };
+        let confirmed = self.previous.as_ref().is_some_and(|previous| {
+            pair.sources == previous.sources
+                && pair.timestamp == previous.timestamp.wrapping_add(MS as u32)
+                && pair.sequences == previous.sequences.map(|seq| seq.wrapping_add(1))
+                && pair.arrival.saturating_duration_since(previous.arrival) <= RESTART_PAIR_WINDOW
+        });
+        self.previous = Some(pair);
+        let packets = std::mem::take(&mut self.packets);
+        match packets {
+            [Some(lower), Some(upper)] if confirmed => Some([lower, upper]),
+            _ => None,
+        }
+    }
+}
+
 // Absolute deviation of the observed inter-packet interval from the RTP interval.
 // Separate clocks per flow. Saturate the last 25 us bin but preserve the true max.
 struct Jitter {
@@ -291,6 +363,7 @@ pub struct Timeline {
     split: bool,
     sources: [Source; 2],
     retired: [Option<(u32, Instant)>; 2],
+    restart_probe: RestartProbe,
     frames: VecDeque<Slot>,
     cursor: Option<u32>,
     played: bool,
@@ -311,6 +384,7 @@ impl Timeline {
             split,
             sources: Default::default(),
             retired: [None; 2],
+            restart_probe: RestartProbe::default(),
             frames: VecDeque::with_capacity(MAX_DEPTH),
             cursor: None,
             played: false,
@@ -411,6 +485,57 @@ impl Timeline {
             self.jitter.percentile(990),self.jitter.percentile(999),self.jitter.max);
     }
 
+    #[cold]
+    fn restart(&mut self, retire_sources: bool, now: Instant) {
+        if retire_sources && self.split {
+            for (retired, source) in self.retired.iter_mut().zip(&self.sources) {
+                if let Some(old) = source.ssrc {
+                    *retired = Some((old, now));
+                }
+            }
+        }
+        self.frames.clear();
+        self.sources = Default::default();
+        self.restart_probe = RestartProbe::default();
+        self.cursor = None;
+        self.played = false;
+        self.restarts += 1;
+    }
+
+    #[cold]
+    fn allow_unmarked_change(&mut self, d: &Datagram, ts: u32, ssrc: u32, seq: u16) -> bool {
+        let last = if self.split {
+            self.sources
+                .iter()
+                .filter_map(|source| source.last)
+                .map(|(_, _, t)| t)
+                .max()
+        } else {
+            self.sources[d.flow].last.map(|(_, _, t)| t)
+        };
+        let Some(quiet) = last.map(|t| d.arrival.saturating_duration_since(t)) else {
+            return true;
+        };
+        if quiet >= SOURCE_GUARD {
+            return true;
+        }
+        if self.split && quiet >= RESTART_QUIET {
+            if let Some(packets) = self.restart_probe.observe(d, ts, ssrc, seq) {
+                self.restart(true, d.arrival);
+                for (flow, packet) in packets.iter().enumerate() {
+                    self.insert(Datagram {
+                        flow,
+                        bytes: &packet.bytes,
+                        arrival: packet.arrival,
+                    });
+                }
+            }
+        } else {
+            self.invalid += 1;
+        }
+        false
+    }
+
     // Keep the playout cursor in wrapping RTP time. A new SSRC retires both flows
     // together. A discontinuity never allocates a timestamp-sized silence gap.
     pub fn insert(&mut self, d: Datagram) {
@@ -421,7 +546,7 @@ impl Timeline {
             || b[0] != 0x80
             || b[1] & 0x7f != 96
             || (b.len() - 12) % (3 * width) != 0
-            || (self.split && b.len() != 12 + 3 * width * MS)
+            || (self.split && b.len() != PAIRED_PACKET_SIZE)
             || b.len() > 12 + 256 * CH * 3
         {
             self.invalid += 1;
@@ -442,28 +567,11 @@ impl Timeline {
             return;
         }
         let changed = self.sources[f].ssrc.is_some_and(|s| s != ssrc);
-        if changed
-            && b[1] & 128 == 0
-            && self.sources[f]
-                .last
-                .is_some_and(|(_, _, t)| d.arrival.saturating_duration_since(t) < SOURCE_GUARD)
-        {
-            self.invalid += 1;
+        if changed && b[1] & 128 == 0 && !self.allow_unmarked_change(&d, ts, ssrc, seq) {
             return;
         }
         if changed || diff > (MAX_DEPTH - count) as i32 {
-            if changed && self.split {
-                for (retired, source) in self.retired.iter_mut().zip(&self.sources) {
-                    if let Some(old) = source.ssrc {
-                        *retired = Some((old, d.arrival));
-                    }
-                }
-            }
-            self.frames.clear();
-            self.sources = Default::default();
-            self.cursor = None;
-            self.played = false;
-            self.restarts += 1;
+            self.restart(changed, d.arrival);
         } else if self.split && diff % MS as i32 != 0 {
             // Relative alignment survives arbitrary RTP start times and
             // u32 rollover. Never interleave two different sample grids.
@@ -592,10 +700,15 @@ pub fn test_packet(q: &mut Timeline, flow: usize, n: u32) {
 
 #[cfg(test)]
 pub fn inject(q: &mut Timeline, flow: usize, bytes: &[u8]) {
+    inject_at(q, flow, bytes, Instant::now());
+}
+
+#[cfg(test)]
+pub fn inject_at(q: &mut Timeline, flow: usize, bytes: &[u8], arrival: Instant) {
     q.insert(Datagram {
         flow,
         bytes,
-        arrival: Instant::now(),
+        arrival,
     });
 }
 
@@ -603,6 +716,18 @@ pub fn inject(q: &mut Timeline, flow: usize, bytes: &[u8]) {
 mod tests {
     use super::*;
     fn send(q: &mut Timeline, flow: usize, ssrc: u32, seq: u16, ts: u32, level: u8) {
+        send_at(q, flow, ssrc, seq, ts, level, Instant::now());
+    }
+
+    fn send_at(
+        q: &mut Timeline,
+        flow: usize,
+        ssrc: u32,
+        seq: u16,
+        ts: u32,
+        level: u8,
+        arrival: Instant,
+    ) {
         let mut bytes = [0; 12 + MS * 8 * 3];
         bytes[0] = 0x80;
         bytes[1] = if seq == 0 { 0xe0 } else { 96 };
@@ -615,8 +740,77 @@ mod tests {
         q.insert(Datagram {
             flow,
             bytes: &bytes,
-            arrival: Instant::now(),
+            arrival,
         });
+    }
+
+    #[test]
+    fn dropped_start_markers_recover_on_two_aligned_new_pairs() {
+        for first in [0, 1] {
+            let start = Instant::now();
+            let mut q = Timeline::new(true);
+            let second = 1 - first;
+            for flow in [first, second] {
+                send_at(&mut q, flow, 11 + flow as u32, 0, 240, 16, start);
+            }
+            q.pop_ms(|_, frame| assert_eq!(*frame, [0.125; CH]));
+            let restart_ts = u32::MAX - 47;
+            for (tick, stamp) in [(8, restart_ts), (9, 0)] {
+                for flow in [first, second] {
+                    send_at(
+                        &mut q,
+                        flow,
+                        21 + flow as u32,
+                        tick as u16,
+                        stamp,
+                        32 + 16 * flow as u8,
+                        start + Duration::from_millis(tick),
+                    );
+                }
+                assert_eq!(q.restarts, u64::from(tick == 9));
+            }
+            // An old in-flight packet from either port must not overwrite
+            // a sample or trigger a second reset after the new pair.
+            for flow in [second, first] {
+                send_at(
+                    &mut q,
+                    flow,
+                    11 + flow as u32,
+                    1,
+                    0,
+                    8,
+                    start + Duration::from_millis(10),
+                );
+            }
+            assert!(q.complete(MS));
+            q.pop_ms(|_, frame| {
+                assert_eq!(frame[..8], [0.25; 8]);
+                assert_eq!(frame[8..], [0.375; 8]);
+            });
+            assert_eq!((q.restarts, q.missing), (1, 0));
+        }
+    }
+
+    #[test]
+    fn unmarked_source_change_cannot_interrupt_a_live_partner() {
+        let start = Instant::now();
+        let mut q = Timeline::new(true);
+        for flow in 0..2 {
+            send_at(&mut q, flow, 11 + flow as u32, 0, 0, 16, start);
+        }
+        q.pop_ms(|_, _| {});
+        for tick in 1..=160u32 {
+            let timestamp = tick * MS as u32;
+            let arrival = start + Duration::from_millis(tick.into());
+            send_at(&mut q, 0, 11, tick as u16, timestamp, 16, arrival);
+            send_at(&mut q, 1, 22, tick as u16, timestamp, 96, arrival);
+            q.pop_ms(|_, frame| {
+                assert_eq!(frame[..8], [0.125; 8]);
+                assert_eq!(frame[8..], [0.0; 8]);
+            });
+        }
+        assert_eq!(q.restarts, 0);
+        assert_eq!(q.packets, [161, 1]);
     }
 
     #[test]

@@ -112,6 +112,10 @@ Discontinuities have a bounded memory cost. In paired mode the receiver
 rejects an off-grid timestamp and remembers the previous source IDs for
 100 ms across a source change so delayed packets from the previous session
 cannot mix adjacent takes during that interval.
+If both start markers are lost, the receiver can also restart after 8 ms
+with neither old flow heard, once two consecutive pairs from the new sources
+agree on timestamp and sequence progression. An unmarked source change on
+only one port cannot interrupt an active partner.
 All tracks go through the same rate converter and
 clock correction. A lock-free ring separates it from CoreAudio.
 

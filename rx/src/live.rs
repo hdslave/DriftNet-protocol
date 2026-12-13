@@ -1192,6 +1192,58 @@ mod tests {
     }
 
     #[test]
+    fn live_playout_recovers_when_the_new_stream_has_no_start_markers() {
+        for quantum in [64, 128, 512] {
+            let (mut w, mut out) = pair(RATE, "5");
+            let start = Instant::now();
+            let mut audio = vec![0.0; quantum * CH];
+            let mut due = 0;
+            let mut recovered = None;
+            for tick in 0..260u32 {
+                let old = w.timeline.restarts;
+                let restarted = tick >= 200;
+                let timestamp = (if restarted { tick - 200 } else { tick }) * MS as u32;
+                for flow in [1, 0] {
+                    let mut bytes = [0; 12 + 3 * (CH / 2) * MS];
+                    bytes[0] = 0x80;
+                    bytes[1] = if tick == 0 { 0xe0 } else { 96 };
+                    bytes[2..4].copy_from_slice(&(tick as u16).to_be_bytes());
+                    bytes[4..8].copy_from_slice(&timestamp.to_be_bytes());
+                    bytes[11] = 1 + flow as u8 + if restarted { 2 } else { 0 };
+                    for (i, sample) in bytes[12..].chunks_exact_mut(3).enumerate() {
+                        sample[0] = (flow * 8 + i % 8 + 1) as u8 + if restarted { 32 } else { 0 };
+                    }
+                    net::inject_at(
+                        &mut w.timeline,
+                        flow,
+                        &bytes,
+                        start + Duration::from_millis(tick.into()),
+                    );
+                }
+                if w.timeline.restarts != old {
+                    w.reset();
+                    recovered = Some(tick);
+                }
+                w.pump_with(u64::from(tick) * 1000, |_, _| Ok(())).unwrap();
+                due += MS;
+                while due >= quantum {
+                    due -= quantum;
+                    out.drain_at(&mut audio, CH, u64::from(tick) * 1000);
+                    if tick >= 215 + quantum.div_ceil(MS) as u32 {
+                        for frame in audio.chunks_exact(CH) {
+                            for (c, &sample) in frame.iter().enumerate() {
+                                assert!((sample - (c + 33) as f32 / 128.0).abs() < 0.0001);
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(recovered, Some(208));
+            assert_eq!((w.generation, w.overflow, w.timeline.missing), (1, 0, 0));
+        }
+    }
+
+    #[test]
     fn stopped_callback_never_exceeds_ring_capacity() {
         let (mut w, mut out) = pair(RATE, "5");
         let mut audio = [0.0; MS * CH];
