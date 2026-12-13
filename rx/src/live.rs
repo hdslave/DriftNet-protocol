@@ -42,6 +42,19 @@ struct Output {
     prime: usize,
     playing: bool,
     track: Option<usize>,
+    preview: bool,
+}
+
+// Equal-power gain for 16 uncorrelated tracks. Keep ordinary levels linear
+// and smoothly bound coincident peaks, with no lookahead or gain state.
+fn preview_mix(samples: &Frame) -> f32 {
+    let x = samples.iter().sum::<f32>() * 0.25;
+    let excess = x.abs() - 0.75;
+    if excess <= 0.0 {
+        x
+    } else {
+        (0.75 + excess / (1.0 + 4.0 * excess)).copysign(x)
+    }
 }
 
 impl Output {
@@ -84,9 +97,10 @@ impl Output {
             return;
         };
         let (a, b) = chunk.as_slices();
-        // The bundled device overwrites the whole buffer on a full
-        // callback. Clear padding, solo outputs and partial buffers.
-        if channels != CH || got * CH != dst.len() || self.track.is_some() {
+        // Full stereo and full multichannel callbacks overwrite every sample.
+        // Still clear startup padding, underruns and unused device channels.
+        let writes_all = channels == 2 || (channels == CH && self.track.is_none());
+        if !writes_all || got * channels != dst.len() {
             dst.fill(0.0);
         }
         let (left, right) = dst[start..].split_at_mut(a.len() * channels);
@@ -96,6 +110,8 @@ impl Output {
                     out[..2].fill(samples[c]);
                 } else if channels >= CH {
                     out[..CH].copy_from_slice(samples);
+                } else if self.preview {
+                    out[..2].fill(preview_mix(samples));
                 } else {
                     out[..2].fill(samples.iter().sum::<f32>() / CH as f32);
                 }
@@ -233,6 +249,7 @@ impl Worker {
             prime,
             playing: false,
             track: args.track.map(|n| n as usize - 1),
+            preview: args.preview,
         };
         Ok((
             Self {
@@ -633,6 +650,9 @@ pub fn run_live(args: &Args) -> io::Result<()> {
     .ok_or_else(|| io::Error::other("no matching output, see --list-devices"))?;
     let cfg = device.default_output_config().map_err(io::Error::other)?;
     let channels = cfg.channels() as usize;
+    if args.preview && channels != 2 {
+        return Err(io::Error::other("preview requires a stereo output"));
+    }
     if cfg.sample_format() != cpal::SampleFormat::F32
         || channels < 2
         || args.multichannel && channels < CH
@@ -654,6 +674,8 @@ pub fn run_live(args: &Args) -> io::Result<()> {
             "solo"
         } else if channels >= CH {
             "separate tracks"
+        } else if args.preview {
+            "stereo preview mix"
         } else {
             "mono sum to stereo"
         }
@@ -794,6 +816,50 @@ mod tests {
             worker.publish(&mut tx).unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[test]
+    fn preview_gain_preserves_quiet_mix_and_bounds_correlated_peaks() {
+        let args = Args::parse_from(["spante-rx", "--split", "--live", "--preview"]);
+        let (mut worker, mut out) = Worker::new(&args, RATE).unwrap();
+        let mut one = [0.0; CH];
+        one[15] = 0.5;
+        for frame in [one, [0.125; CH], [1.0; CH], [-1.0; CH], [0.0; CH], one] {
+            worker.ring.push((0, frame)).unwrap();
+        }
+        for _ in 0..out.prime {
+            worker.ring.push((0, [0.0; CH])).unwrap();
+        }
+        let mut stereo = [f32::NAN; 10];
+        out.drain(&mut stereo, 2);
+        assert_eq!(stereo[..4], [0.125, 0.125, 0.5, 0.5]);
+        assert!(stereo[4] > 0.75 && stereo[4] < 1.0);
+        assert_eq!(stereo[4], stereo[5]);
+        assert_eq!(stereo[6..8], [-stereo[4]; 2]);
+        assert_eq!(stereo[8..], [0.0; 2]);
+        out.track = Some(15);
+        out.drain(&mut stereo[..2], 2);
+        assert_eq!(stereo[..2], [0.5; 2]);
+        assert_eq!(worker.stats.under.load(Ordering::Relaxed), 0);
+        assert!(Args::try_parse_from(["rx", "--live", "--preview", "--multichannel"]).is_err());
+        assert!(Args::try_parse_from(["rx", "--live", "--preview", "--silent"]).is_err());
+    }
+
+    #[test]
+    fn preview_clears_startup_and_underrun_padding() {
+        let args = Args::parse_from(["spante-rx", "--split", "--live", "--preview"]);
+        let (mut worker, mut out) = Worker::new(&args, RATE).unwrap();
+        for _ in 0..=out.prime {
+            worker.ring.push((0, [0.125; CH])).unwrap();
+        }
+        let mut first = [f32::NAN; 6];
+        out.drain(&mut first, 2);
+        assert_eq!(first, [0.0, 0.0, 0.0, 0.0, 0.5, 0.5]);
+        let mut last = vec![f32::NAN; (out.prime + 1) * 2];
+        out.drain(&mut last, 2);
+        assert!(last[..out.prime * 2].iter().all(|&x| x == 0.5));
+        assert_eq!(last[out.prime * 2..], [0.0; 2]);
+        assert_eq!(worker.stats.under.load(Ordering::Relaxed), 1);
     }
 
     #[test]

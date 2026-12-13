@@ -62,6 +62,8 @@ current sample rate and defaults to its current buffer size. Use an F32 device.
 With 16 or more outputs, tracks go to channels 1–16. With 2–15 outputs the first
 stereo pair gets the mono average. Extra outputs are silent.
 
+- On a two-channel device, `--preview` mixes the tracks at one quarter of
+  their summed level and rounds off peaks above 0.75. Start with low volume.
 - Use `--track 7` to monitor track 7 on both sides.
 - Use `--multichannel` to require 16 separate outputs. A DAW needs a multichannel
   loopback device or an interface with internal routing. This CLI does not

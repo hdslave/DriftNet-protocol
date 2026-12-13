@@ -65,6 +65,9 @@ struct Args {
     /// Monitor one mono track on both stereo outputs (1-16).
     #[arg(long,requires="live",value_parser=clap::value_parser!(u8).range(1..=16))]
     track: Option<u8>,
+    /// Use the louder, peak-protected monitor mix on a stereo device.
+    #[arg(long, requires = "live", conflicts_with_all = ["multichannel", "silent"])]
+    preview: bool,
     /// Fail unless all tracks can be routed separately.
     #[arg(long, requires = "live", conflicts_with = "track")]
     multichannel: bool,
