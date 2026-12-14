@@ -106,14 +106,9 @@ engine tap and sender are in DriftOS. See [tests and tuning](docs/link.md)
 for local loopback and Docker checks. The Mac app controls routing and metering.
 Mix the individual tracks in the DAW.
 
-## Credits
-
-[hdslave](https://github.com/hdslave) created SPante and its Mac app,
-[DriftNet](https://github.com/hdslave/DriftNet), and is the maintainer. The
-sender is part of [DriftOS](https://github.com/hdslave/DriftOS), which hdslave
-also built and maintains.
-
 ## License
 
 SPante is MIT OR Apache-2.0. See LICENSE-MIT and LICENSE-APACHE.
 DriftOS is a separate project with its own license.
+
+Made and maintained by [hdslave](https://github.com/hdslave).
