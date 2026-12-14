@@ -133,3 +133,5 @@ Mix the individual tracks in the DAW.
 
 SPante is MIT OR Apache-2.0. See LICENSE-MIT and LICENSE-APACHE.
 DriftOS is a separate project with its own license.
+
+Made and maintained by [hdslave](https://github.com/hdslave).
