@@ -23,6 +23,7 @@ identifiers below are 16 lowercase hex digits.
 | `SPANTE1 OFFER id key` | The unit reserves the peer for two seconds and sends its random challenge. |
 | `SPANTE1 BUSY id` | Another peer holds the reservation or stream. |
 | `SPANTE1 BUSES key` | The Mac requests the third flow before PLAY and on renewal. This optional message cannot start or renew a lease. |
+| `SPANTE1 STEREO key` | The Mac requests the stereo layout: true L/R tracks and the dry input. Same timing and limits as BUSES. |
 | `SPANTE1 PLAY key` | The Mac confirms, then renews once per second. The unit streams to the validated peer. |
 | `SPANTE1 STOP key` | The Mac releases the stream. Four seconds without renewal also release it. |
 
@@ -59,6 +60,62 @@ flips bit 30. The receiver checks bus sequence, timestamp and SSRC against
 a track flow. A bus packet cannot start or reset the track timeline.
 Uncompressed audio takes 18.432 Mbit/s for 16 channels or 25.344 Mbit/s for
 22 before headers.
+
+### Stereo tracks
+
+In the stereo layout every track arrives as its own left and right
+channels, taken after its insert, pan, fader and mute. Nothing is folded
+down or rebuilt. DriftOS converts each channel from its 44.1 kHz engine to
+the 48 kHz stream, and a capture holds exactly the 24-bit values it sent.
+Live playout adds one more conversion that follows the Mac's clock. The bus
+flow also carries the unit's dry input.
+
+| Inputs | UDP | Encoding | Payload | Channels in order |
+| --- | --- | --- | --- | --- |
+| 1–8 | 5004 | RTP PT 97, L24/48000/8 | 1152 bytes | tracks 1–4: L1 R1 L2 R2 L3 R3 L4 R4 |
+| 9–16 | 5006 | RTP PT 97, L24/48000/8 | 1152 bytes | tracks 5–8 |
+| 33–40 | 5008 | RTP PT 97, L24/48000/8 | 1152 bytes | master L/R, FX return L/R, phones L/R, input L/R |
+| 17–24 | 5010 | RTP PT 97, L24/48000/8 | 1152 bytes | tracks 9–12 |
+| 25–32 | 5012 | RTP PT 97, L24/48000/8 | 1152 bytes | tracks 13–16 |
+
+The dry input is the unit's INPUT L/R as the converter delivers it: before
+the sampler's limiter, monitoring, effects and mutes. Global mute silences
+tracks and buses but not the input. DriftOS processes each 64-frame engine
+block with the input frames the converter delivered during the block before
+it, so in any packet the input is one engine block (about 1.45 ms at
+44.1 kHz) older than the tracks and buses.
+
+The payload type marks the layout. A session uses one layout on every
+flow and changes it only with a new SSRC, which restarts the receiver.
+A receiver without `--stereo` rejects PT 97 packets as invalid instead of
+reading L/R pairs as mono tracks. Older senders use PT 96 on 5004 and 5006
+and a six-channel bus. A stereo receiver plays their tracks the same on
+both sides of each pair, leaves the input silent and waits for no other flow.
+
+DriftOS **Stereo Tracks → Auto** selects the stereo layout when the Mac sends
+`SPANTE1 STEREO key`. Manual routes require **On**. Relative to the lower
+track SSRC, the 5010 and 5012 SSRCs flip bit 29 and bits 31 and 29.
+Sequence numbers and timestamps match the other flows. The sender transmits
+the bus, then 5010 and 5012, then 5004 and 5006.
+
+The receiver treats 5010 and 5012 like the bus packet. They can use the
+existing reorder window, and after three consecutive misses the other
+tracks proceed without them until a matching packet returns. A lost packet
+silences only its four tracks for that millisecond. The receiver reports
+`missing_frames` for 5010 and 5012. A lost 5004 or 5006 packet silences its
+four tracks, as before.
+
+The CLI uses `--split --buses --stereo` for 40 channels: track *n* on
+channels 2*n*−1 and 2*n*, then master, FX return, headphones and the dry
+input on 33–40. With `--track` it monitors that track in stereo;
+`--preview --bus input` monitors the input. The preview mix sums the left
+and right channels separately. The test sender uses `-s -B -S`; `-K` drops
+5010 and 5012 for nine seconds.
+
+The five flows carry 46.08 Mbit/s of audio, about 49 Mbit/s on the wire with
+RTP, UDP, IPv4 and Ethernet framing. This fits the SP-16's 100Base-TX link
+with room for Web Display and control traffic. Five packets leave the sender
+each millisecond and take about 0.49 ms to serialize at 100 Mbit/s.
 
 The receiver accepts this fixed profile with a shared RTP time base. It does not negotiate arbitrary stream configurations. Use only
 one sender per port set and destination. The original v0 test uses one port,
@@ -117,7 +174,9 @@ The partial file is retained.
 A missing bus packet can use the existing reorder window. Only the six
 bus channels are zero-filled if it misses playback. After three consecutive
 misses, complete track pairs proceed immediately until a matching bus
-packet returns. M3 meter snapshots include 22 peaks, the adaptive reserve
+packet returns. M4 snapshots with `--stereo` add 40 peaks and, after the
+bus counters, packets and missing frames on 5010 and 5012.
+M3 meter snapshots include 22 peaks, the adaptive reserve
 (0 for fixed), accepted bus packets and bus gap frames. The original
 16-channel M1/M2 reports are unchanged.
 

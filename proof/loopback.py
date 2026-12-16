@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise 16 channels on loopback with a file, a timer or silent CoreAudio."""
+"""Exercise 16, 22 or 40 channels on loopback with a file, a timer or silent CoreAudio."""
 import argparse
 import os
 import pathlib
@@ -15,6 +15,8 @@ mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--file", action="store_true", help="bit-exact capture instead of playout")
 mode.add_argument("--coreaudio", action="store_true", help="run the real device callback with silent output")
 parser.add_argument("--v0", action="store_true")
+parser.add_argument("--buses", action="store_true", help="add the six-channel bus flow (22 channels)")
+parser.add_argument("--stereo", action="store_true", help="16 true stereo tracks, buses and the dry input (40 channels)")
 args = parser.parse_args()
 base = root / "proof/out"
 base.mkdir(exist_ok=True)
@@ -33,6 +35,12 @@ for ms in args.latencies:
     if not args.v0:
         cmd += ["--split"]
         tx += ["-s"]
+    if args.buses or args.stereo:
+        cmd += ["--buses"]
+        tx += ["-B"]
+    if args.stereo:
+        cmd += ["--stereo"]
+        tx += ["-S"]
     if args.file:
         cmd += ["-o", capture]
         tx += ["-r", ref]

@@ -1,4 +1,6 @@
-// spante-tx: 16ch test tones for v0 or the paired DriftOS flows.
+// spante-tx: 16ch test tones for v0 or the paired DriftOS flows, optionally
+// with stereo buses (-B) and the stereo layout (-S): 16 tracks as true L/R
+// pairs on four flows (payload type 97) and the dry input on the bus flow.
 // Sends RTP+L24 multicast, paced in real time, and writes the transmitted
 // int32LE frames to a reference file for the bit-exact proof gate.
 // MIT OR Apache-2.0. See LICENSE-MIT, LICENSE-APACHE.
@@ -40,12 +42,21 @@ static int request_periodic(void) {
 
 #define CH 16
 #define BUS_CH 6
+#define INPUT_CH 2
+#define FLOW_CH 8
+#define MAX_CH (2 * CH + BUS_CH + INPUT_CH)
 #define RATE 48000
 
 static uint64_t now_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
+static void put24(uint8_t *data, size_t *at, int32_t s) {
+  data[(*at)++] = (uint8_t)((uint32_t)s >> 24);
+  data[(*at)++] = (uint8_t)((uint32_t)s >> 16);
+  data[(*at)++] = (uint8_t)((uint32_t)s >> 8);
 }
 
 static void sleep_until(uint64_t deadline) {
@@ -65,9 +76,15 @@ int main(int argc, char **argv) {
   const char *refpath = NULL;
   int port = 0, secs = 20, fpp = 24, ttl = 1, opt;
   int port_set = 0;
-  int split = 0, periodic = 0, gap = 0, bus_gap = 0, buses = 0;
-  while ((opt = getopt(argc, argv, "BRGHsg:p:d:f:t:r:")) != -1) {
+  int split = 0, periodic = 0, gap = 0, bus_gap = 0, buses = 0, stereo = 0, upper_gap = 0;
+  while ((opt = getopt(argc, argv, "BRGHSKsg:p:d:f:t:r:")) != -1) {
     switch (opt) {
+    case 'S':
+      stereo = 1;
+      break;
+    case 'K':
+      upper_gap = 1;
+      break;
     case 'B':
       buses = 1;
       break;
@@ -103,7 +120,7 @@ int main(int argc, char **argv) {
       refpath = optarg;
       break;
     default:
-      fprintf(stderr, "usage: spante-tx [-R] [-G] [-s [-B [-H]]] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
+      fprintf(stderr, "usage: spante-tx [-R] [-G] [-s [-B [-H] [-S [-K]]]] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
       return 1;
     }
   }
@@ -126,12 +143,24 @@ int main(int argc, char **argv) {
     fprintf(stderr, "-B needs -s\n");
     return 1;
   }
-  const int channels = buses ? CH + BUS_CH : CH;
+  if (stereo && !buses) {
+    fprintf(stderr, "-S needs -s -B\n");
+    return 1;
+  }
+  if (upper_gap && (!stereo || refpath || gap)) {
+    fprintf(stderr, "-K needs -S without -G or a reference file\n");
+    return 1;
+  }
+  /* Source channels: tracks (16 mono, or 16 L/R pairs), then six bus
+     channels and, in the stereo layout, the dry input L/R. */
+  const int tracks = stereo ? 2 * CH : CH;
+  const int channels = tracks + (buses ? BUS_CH : 0) + (stereo ? INPUT_CH : 0);
+  const uint8_t pt = stereo ? 97 : 96;
   if (split)
     fpp = 48;
   if (!port_set)
     port = split ? 5004 : 16160;
-  if (port < 1 || port > 65535 - 2 * (split + buses) || secs < 1 || secs > 36000 ||
+  if (port < 1 || port > 65535 - 2 * (split + buses + 2 * stereo) || secs < 1 || secs > 36000 ||
       fpp < 1 || fpp > 256 || ttl < 0 || ttl > 255) {
     fprintf(stderr, "invalid port, duration, packet size or ttl\n");
     return 1;
@@ -165,16 +194,17 @@ int main(int argc, char **argv) {
   }
 
   uint8_t pkt[12 + 256 * CH * 3];
-  uint8_t bus[12 + 48 * BUS_CH * 3];
-  uint8_t upper[12 + 48 * CH / 2 * 3];
+  uint8_t bus[12 + 48 * (BUS_CH + INPUT_CH) * 3];
+  uint8_t upper[12 + 48 * FLOW_CH * 3];
+  uint8_t side[2][12 + 48 * FLOW_CH * 3]; /* stereo tracks 9-12 and 13-16 */
   if ((size_t)fpp * CH * 3 + 12 > sizeof(pkt)) {
     fprintf(stderr, "frames/pkt too large\n");
     return 1;
   }
   uint16_t seq = 0;
   uint32_t ssrc = (uint32_t)rand() ^ (uint32_t)getpid() ^ (uint32_t)now_ns();
-  double phase[CH + BUS_CH] = {0};
-  double step[CH + BUS_CH];
+  double phase[MAX_CH] = {0};
+  double step[MAX_CH];
   for (int c = 0; c < channels; c++)
     step[c] = 2.0 * M_PI * (200 + c * 50) / RATE;
 
@@ -195,7 +225,7 @@ int main(int argc, char **argv) {
       n = (int)(total_frames - sent_frames);
     /* header */
     pkt[0] = 0x80;
-    pkt[1] = (npkt == 0 ? 0x80 : 0x00) | 96;
+    pkt[1] = (uint8_t)((npkt == 0 ? 0x80 : 0x00) | pt);
     pkt[2] = (uint8_t)(seq >> 8);
     pkt[3] = (uint8_t)seq;
     uint32_t ts = (uint32_t)sent_frames;
@@ -208,8 +238,8 @@ int main(int argc, char **argv) {
     pkt[10] = (uint8_t)(ssrc >> 8);
     pkt[11] = (uint8_t)ssrc;
     /* payload + ref */
-    int32_t frame[CH + BUS_CH];
-    size_t o = 12, hi = 12, extra = 12;
+    int32_t frame[MAX_CH];
+    size_t o = 12, hi = 12, extra = 12, sides[2] = {12, 12};
     if (buses) {
       memcpy(bus, pkt, 12);
       bus[8] ^= 0x40;
@@ -218,18 +248,34 @@ int main(int argc, char **argv) {
       memcpy(upper, pkt, 12);
       upper[8] ^= 0x80;
     }
+    if (stereo) {
+      for (int h = 0; h < 2; h++) {
+        memcpy(side[h], pkt, 12);
+        side[h][8] ^= h ? 0xa0 : 0x20;
+      }
+    }
     for (int i = 0; i < n; i++) {
       for (int c = 0; c < channels; c++) {
         phase[c] += step[c];
-        int32_t s = (int32_t)(sin(phase[c]) * 0.8 * 2147483647.0) & ~0xFF;
-        frame[c] = s;
-        int second = split && c >= CH / 2;
-        size_t *at = c >= CH ? &extra : second ? &hi : &o;
-        uint8_t *data = c >= CH ? bus : second ? upper : pkt;
-        data[(*at)++] = (uint8_t)((uint32_t)s >> 24);
-        data[(*at)++] = (uint8_t)((uint32_t)s >> 16);
-        data[(*at)++] = (uint8_t)((uint32_t)s >> 8);
+        frame[c] = (int32_t)(sin(phase[c]) * 0.8 * 2147483647.0) & ~0xFF;
       }
+      if (stereo) {
+        /* Eight channels (four L/R tracks) per flow: 5004, 5006, then the
+           two auxiliary flows. The samples are sent unchanged. */
+        uint8_t *flow[4] = {pkt, upper, side[0], side[1]};
+        size_t *at[4] = {&o, &hi, &sides[0], &sides[1]};
+        for (int c = 0; c < tracks; c++)
+          put24(flow[c / FLOW_CH], at[c / FLOW_CH], frame[c]);
+      } else {
+        for (int t = 0; t < CH; t++) {
+          if (split && t >= CH / 2)
+            put24(upper, &hi, frame[t]);
+          else
+            put24(pkt, &o, frame[t]);
+        }
+      }
+      for (int c = tracks; c < channels; c++)
+        put24(bus, &extra, frame[c]);
       if (ref && fwrite(frame, sizeof(*frame) * channels, 1, ref) != 1) {
         perror("fwrite ref");
         return 1;
@@ -249,6 +295,18 @@ int main(int argc, char **argv) {
       if (sendto(fd, bus, extra, 0, (struct sockaddr *)&dst, sizeof(dst)) < 0) {
         perror("sendto bus");
         return 1;
+      }
+    }
+    /* Tracks 9-16 go after the bus and before tracks 1-8, like DriftOS. */
+    if (upper_gap && sent_frames >= 4 * RATE && sent_frames < 13 * RATE) {
+      skipped += 2;
+    } else if (stereo) {
+      for (int h = 0; h < 2; h++) {
+        dst.sin_port = htons((uint16_t)(port + 6 + 2 * h));
+        if (sendto(fd, side[h], sides[h], 0, (struct sockaddr *)&dst, sizeof(dst)) < 0) {
+          perror("sendto tracks 9-16");
+          return 1;
+        }
       }
     }
     dst.sin_port = htons((uint16_t)port);
@@ -282,6 +340,6 @@ int main(int argc, char **argv) {
     return 1;
   }
   fprintf(stderr, "tx: worst scheduled send %llu us late\n", (unsigned long long)(max_late / 1000));
-  fprintf(stderr, "tx: %ld packets, %ld frames, %ld late\n", npkt * (1 + split + buses) - skipped, sent_frames, late);
+  fprintf(stderr, "tx: %ld packets, %ld frames, %ld late\n", npkt * (1 + split + buses + 2 * stereo) - skipped, sent_frames, late);
   return 0;
 }

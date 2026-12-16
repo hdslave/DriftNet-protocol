@@ -31,9 +31,13 @@ struct Args {
     /// Include the stereo master, post-FX return and headphones on port + 4.
     #[arg(long, requires = "split", conflicts_with = "list_devices")]
     buses: bool,
+    /// 40 channels: true stereo tracks (9-16 on port + 6 and + 8) and the dry
+    /// input on the bus flow, or a mono sender's tracks on both sides.
+    #[arg(long, requires = "buses")]
+    stereo: bool,
     /// Monitor one stereo pair from the bus flow.
     #[arg(long, requires_all = ["buses", "preview"], conflicts_with = "track",
-          value_parser = ["master", "fx", "phones"])]
+          value_parser = ["master", "fx", "phones", "input"])]
     bus: Option<String>,
     /// Capture all tracks as interleaved signed S32LE.
     #[arg(long, short)]
@@ -73,7 +77,7 @@ struct Args {
     #[arg(long, requires = "split", conflicts_with_all = ["output", "list_devices"],
           value_parser = clap::value_parser!(u32).range(3..=100))]
     max_latency_ms: Option<u32>,
-    /// Monitor one mono track on both stereo outputs (1-16).
+    /// Monitor one track (1-16) on both stereo outputs, in stereo with --stereo.
     #[arg(long,requires="live",value_parser=clap::value_parser!(u8).range(1..=16))]
     track: Option<u8>,
     /// Use the louder, peak-protected monitor mix on a stereo device.
@@ -84,23 +88,66 @@ struct Args {
     multichannel: bool,
 }
 
-const BYTES_PER_FRAME: usize = net::FULL * size_of::<i32>();
+const BYTES_PER_FRAME: usize = net::STEREO * size_of::<i32>();
 
 fn write_capture(
     out: &mut impl Write,
     timeline: &mut net::Timeline,
     pcm: &mut [u8; net::MS * BYTES_PER_FRAME],
 ) -> io::Result<()> {
+    let stereo = timeline.stereo_counters().is_some();
     let extended = timeline.bus_counters().is_some();
-    let stride = if extended { net::FULL } else { net::CH } * size_of::<i32>();
-    let buses = timeline.take_buses();
+    let channels = if stereo {
+        net::STEREO
+    } else if extended {
+        net::FULL
+    } else {
+        net::CH
+    };
+    let stride = channels * size_of::<i32>();
+    // Take auxiliary frames for the cursor before popping its millisecond.
+    let lr = timeline.stereo_layout();
+    let upper = if stereo {
+        timeline.take_stereo()
+    } else {
+        [None, None]
+    };
+    let buses = if extended {
+        timeline.take_buses()
+    } else {
+        None
+    };
     let mut encode = |index: usize, frame: &net::Frame| {
         let start = index * stride;
         let dest = &mut pcm[start..start + stride];
-        let extra = buses.as_ref().map_or(&[0.0; net::BUS_CH], |b| &b[index]);
+        let mut samples = [0.0f32; net::STEREO];
+        if stereo && lr {
+            // Tracks 1-8 as L/R pairs, then tracks 9-16 from their flows.
+            samples[..net::CH].copy_from_slice(frame);
+            for (half, frames) in upper.iter().enumerate() {
+                if let Some(f) = frames {
+                    let at = net::CH + half * net::STEREO_CH;
+                    samples[at..at + net::STEREO_CH].copy_from_slice(&f[index]);
+                }
+            }
+        } else if stereo {
+            for (t, &m) in frame.iter().enumerate() {
+                samples[2 * t] = m;
+                samples[2 * t + 1] = m;
+            }
+        } else {
+            samples[..net::CH].copy_from_slice(frame);
+        }
+        // Buses, then the dry input in the stereo layout (absent: silent).
+        let first = if stereo { 2 * net::CH } else { net::CH };
+        if extended {
+            if let Some(b) = &buses {
+                samples[first..channels].copy_from_slice(&b[index][..channels - first]);
+            }
+        }
         for (slot, &sample) in dest
             .chunks_exact_mut(size_of::<i32>())
-            .zip(frame.iter().chain(extra))
+            .zip(&samples[..channels])
         {
             slot.copy_from_slice(&((sample * 2147483648.0) as i32).to_le_bytes());
         }
@@ -127,14 +174,13 @@ fn run_file(args: &Args, path: &str) -> io::Result<()> {
         // Commit complete pairs immediately. An SSRC change should never
         // throw away a whole reorder window of already assembled stems.
         while timeline.depth() > net::MS * args.latency_ms as usize
-            || args.split && timeline.complete(net::MS) && !timeline.wait_for_bus()
+            || args.split && timeline.complete(net::MS) && !timeline.wait_for_aux()
         {
             write_capture(&mut out, &mut timeline, &mut pcm)?;
         }
     }
     // A timed stop can land between the two sends for one timestamp.
-    if timeline.missing_half().is_some() || (timeline.complete(net::MS) && timeline.wait_for_bus())
-    {
+    if timeline.awaited() != 0 && timeline.depth() > 0 {
         rx.recover(&mut timeline, 1_000)?;
     }
     while timeline.depth() > 0 {
@@ -153,6 +199,19 @@ fn run_file(args: &Args, path: &str) -> io::Result<()> {
             "capture retained with missing stereo buses",
         ));
     }
+    if args.stereo && !timeline.stereo_layout() {
+        return Err(io::Error::other(
+            "capture retained: the sender used the mono track layout",
+        ));
+    }
+    if timeline
+        .stereo_counters()
+        .is_some_and(|(received, missing)| received == 0 || missing != 0)
+    {
+        return Err(io::Error::other(
+            "capture retained with missing stereo tracks 9-16",
+        ));
+    }
     if timeline.restarts != 0 || timeline.late != 0 || timeline.missing != 0 {
         return Err(io::Error::other("capture retained with discontinuities"));
     }
@@ -161,11 +220,21 @@ fn run_file(args: &Args, path: &str) -> io::Result<()> {
 
 fn main() -> io::Result<()> {
     let args = Args::parse();
+    if args.bus.as_deref() == Some("input") && !args.stereo {
+        clap::Command::new("spante-rx")
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--bus input needs --stereo (the dry input travels only in the stereo layout)",
+            )
+            .exit();
+    }
     if let Some(path) = args.output.as_deref() {
         return run_file(&args, path);
     }
     if args.null {
-        return if args.buses {
+        return if args.stereo {
+            live::run_null::<{ net::STEREO }>(&args)
+        } else if args.buses {
             live::run_null::<{ net::FULL }>(&args)
         } else {
             live::run_null::<{ net::CH }>(&args)
@@ -173,7 +242,9 @@ fn main() -> io::Result<()> {
     }
     #[cfg(feature = "live")]
     {
-        if args.buses {
+        if args.stereo {
+            live::run_live::<{ net::STEREO }>(&args)
+        } else if args.buses {
             live::run_live::<{ net::FULL }>(&args)
         } else {
             live::run_live::<{ net::CH }>(&args)

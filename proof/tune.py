@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Find the smallest repeatably clean receiver buffer with a running 16-track sender."""
+"""Find the smallest repeatably clean receiver buffer with a running 16-track (or stereo) sender."""
 import argparse
 from pathlib import Path
 import re
@@ -9,28 +9,36 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def check(log, status, seconds, device_frames=None):
+def check(log, status, seconds, device_frames=None, stereo=False):
     packets = re.findall(r"packets=\[(\d+), (\d+)\]", log)
-    meters = [line.split() for line in log.splitlines() if line.startswith("M1 ")]
+    tag, width = ("M4 ", 57) if stereo else ("M1 ", 28)
+    meters = [line.split() for line in log.splitlines() if line.startswith(tag)]
     if not packets or not meters:
         return "no complete receiver report"
     if status:
         return "receiver error or discontinuity"
     if device_frames is not None:
-        periods = {int(row[8]) for row in meters if len(row) == 28 and row[8] != "0"}
+        periods = {int(row[8]) for row in meters if len(row) == width and row[8] != "0"}
         periods.update(map(int, re.findall(r"quantum=(\d+)f", log)))
         if periods != {device_frames}:
             return f"requested {device_frames} frames, observed {sorted(periods)}"
     # Permit startup and one pending pair at the end of the timed window.
     if min(map(int, packets[-1])) < seconds * 1000 - 100:
         return "short stream"
+    if stereo:
+        flows = re.findall(r"stereo: layout=(\w+) tracks_9_16_packets=\d+ missing_frames=(\d+)", log)
+        if not flows or flows[-1][0] != "lr":
+            return "sender used the mono track layout (STEREO TRACKS off?)"
+        if int(flows[-1][1]):
+            return "tracks 9-16 lost packets"
     active = set()
     for row in meters:
-        if len(row) != 28:
+        if len(row) != width:
             return "incomplete meter snapshot"
-        for i, value in enumerate(row[12:]):
+        # Stereo peaks are L/R pairs per track, then the buses and the input.
+        for i, value in enumerate(row[12:12 + (32 if stereo else 16)]):
             if float(value) > 0:
-                active.add(i + 1)
+                active.add(i // 2 + 1 if stereo else i + 1)
     silent = sorted(set(range(1, 17)) - active)
     if silent:
         return f"no measurable signal on tracks {silent}"
@@ -46,6 +54,8 @@ def main():
     p.add_argument("--port", type=int, default=5004)
     p.add_argument("--interface", default="0.0.0.0")
     p.add_argument("--device")
+    p.add_argument("--stereo", action="store_true",
+                   help="16 true stereo tracks, buses and the dry input (STEREO TRACKS on)")
     p.add_argument("--device-frames", type=int,
                    help="request a shared CoreAudio buffer size (can affect other apps)")
     args = p.parse_args()
@@ -62,6 +72,8 @@ def main():
     cmd = [ROOT / "rx/target/release/spante-rx", "--split", "--live", "--silent", "--meters",
            "--seconds", str(args.seconds), "--group", args.group, "--interface", args.interface,
            "--port", str(args.port)]
+    if args.stereo:
+        cmd += ["--buses", "--stereo"]
     if args.device:
         cmd += ["--device", args.device]
     if args.device_frames is not None:
@@ -75,7 +87,7 @@ def main():
                 result = subprocess.run(cmd + ["--latency-ms", str(ms)], stdout=log, stderr=subprocess.STDOUT,
                                         timeout=args.seconds + 10)
             report = path.read_text()
-            reason = check(report, result.returncode, args.seconds, args.device_frames)
+            reason = check(report, result.returncode, args.seconds, args.device_frames, args.stereo)
             periods = re.findall(r"quantum=(\d+)f", report)
             peak = re.findall(r"peak_ppm=(\d+)", report)
             corrections = re.findall(r"catchup_ms=(\d+)", report)

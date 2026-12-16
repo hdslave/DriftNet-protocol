@@ -1,6 +1,6 @@
 # SPante
 
-SPante sends 16 post-fader tracks and three optional stereo buses from a TORAIZ SP-16 running
+SPante sends 16 post-fader tracks, in mono or stereo, and three optional stereo buses from a TORAIZ SP-16 running
 [DriftOS](https://github.com/hdslave/DriftOS) over wired Ethernet.
 This repository contains the [protocol](docs/link.md), the Rust receiver
 used by DriftNet, a test sender and tools to check timing and channel order.
@@ -53,8 +53,8 @@ address as the destination to keep the stream off unrelated interfaces.
    all tracks active, stop the receiver and run `python3 proof/tune.py`.
    This silently compares 5, 4, 3 and 2 ms twice each.
 
-The wire carries post-fader mono tracks in numerical order. Stereo sources
-are folded down using (L + R) / 2. This feed excludes master processing, send
+The original layout carries post-fader mono tracks in numerical order. Stereo
+sources are folded down using (L + R) / 2. The stereo layout below keeps them. This feed excludes master processing, send
 returns and the physical output level. The track mute and global mute apply.
 
 ### Optional stereo buses
@@ -73,6 +73,27 @@ to **On** in DriftOS. Add `--buses` to the receiver's `--split` command.
 Use `--live --multichannel` with 22 outputs, or `--live --preview --bus master`
 with a stereo device. Use `fx` or `phones` in place of `master` to listen to
 the other pairs. Capture with `--buses` writes 22 interleaved channels.
+
+### Stereo tracks
+
+With **Utility → Audio → Network Audio → Stereo Tracks** on **Auto** (or **On**
+for manual routes), DriftOS sends every track as its own left and right
+channels, without folding them down, and adds the unit's dry input.
+Add `--buses --stereo` to the receiver for 40 channels.
+
+| Inputs | Signal |
+| --- | --- |
+| 1–32 | Track *n* left on input 2*n*−1, right on 2*n* |
+| 33–34 | Master |
+| 35–36 | Send FX return |
+| 37–38 | Headphone mix |
+| 39–40 | Dry INPUT L/R, before any effect |
+
+A sender without the stereo layout still plays, with each track the same on
+both sides and the input silent. `--track 7` monitors track 7 in stereo and
+`--preview --bus input` the input. Permit UDP 5010 and 5012 as well. All five
+flows need about 49 Mbit/s on the wire, which the SP-16's 100 Mbit/s link
+carries. See [stereo tracks](docs/link.md#stereo-tracks).
 
 ## Routing
 

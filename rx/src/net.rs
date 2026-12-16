@@ -9,7 +9,24 @@ use std::time::{Duration, Instant};
 pub const CH: usize = 16;
 pub const BUS_CH: usize = 6;
 pub const FULL: usize = CH + BUS_CH;
-pub type BusFrames = [[f32; BUS_CH]; MS];
+// Stereo layout (RTP payload type 97): every track flow carries four tracks
+// as their true left and right channels, L1 R1 .. L4 R4. Tracks 1-8 use the
+// two original ports and tracks 9-16 two auxiliary flows. The mono layout
+// (payload type 96) carries (L + R) / 2 for eight tracks per flow.
+pub const STEREO_CH: usize = 8;
+// In the stereo layout the bus flow adds the unit's dry INPUT L/R (8 channels).
+pub const INPUT_CH: usize = 2;
+pub const STEREO_BUS_CH: usize = BUS_CH + INPUT_CH;
+pub const STEREO: usize = 2 * CH + STEREO_BUS_CH;
+const PT_MONO: u8 = 96;
+const PT_STEREO: u8 = 97;
+const AUX_CH: usize = 8;
+pub type AuxFrames = [[f32; AUX_CH]; MS];
+// Auxiliary flows follow the two track flows: bus, stereo tracks 9-12, 13-16.
+pub const AUX_FLOWS: usize = 3;
+const BUS: usize = 0;
+// SSRC tags relative to the lower track flow.
+const AUX_TAGS: [u32; AUX_FLOWS] = [0x40000000, 0x20000000, 0xa0000000];
 pub const RATE: u32 = 48000;
 pub const MS: usize = 48;
 pub type Frame = [f32; CH];
@@ -109,15 +126,14 @@ impl Receiver {
         use rustix::event::{fd_set_insert, fd_set_num_elements, select, FdSetElement};
         use std::os::fd::AsRawFd;
 
-        let [lower, upper, ..] = self.sockets.as_slice() else {
+        if self.sockets.len() < 2 {
             return Ok(());
-        };
-        let fds = [
-            lower.as_raw_fd(),
-            upper.as_raw_fd(),
-            self.sockets.get(2).map_or(-1, AsRawFd::as_raw_fd),
-        ];
-        let bound = fds[0].max(fds[1]).max(fds[2]) + 1;
+        }
+        let mut fds = [-1; 2 + AUX_FLOWS];
+        for (fd, socket) in fds.iter_mut().zip(&self.sockets) {
+            *fd = socket.as_raw_fd();
+        }
+        let bound = fds.iter().copied().max().unwrap_or(-1) + 1;
         let mut set = [FdSetElement::default(); 32];
         if fd_set_num_elements(1, bound) > set.len() {
             return Ok(());
@@ -126,11 +142,8 @@ impl Receiver {
         let session = timeline.restarts;
         for _ in 0..8 {
             let left = end.saturating_duration_since(Instant::now());
-            let complete = timeline.complete(MS);
-            if left.is_zero()
-                || timeline.restarts != session
-                || (complete && !timeline.wait_for_bus())
-            {
+            let awaited = timeline.awaited();
+            if left.is_zero() || timeline.restarts != session || awaited == 0 {
                 break;
             }
             let timeout = Timespec {
@@ -138,27 +151,21 @@ impl Receiver {
                 tv_nsec: left.subsec_nanos().into(),
             };
             set.fill(FdSetElement::default());
-            let missing = if complete {
-                Some(2)
-            } else {
-                timeline.missing_half()
-            };
             for (flow, &fd) in fds.iter().enumerate() {
-                if fd >= 0 && missing.map_or(flow < 2, |needed| needed == flow) {
+                if fd >= 0 && awaited & (1 << flow) != 0 {
                     fd_set_insert(&mut set, fd);
                 }
             }
-            // SAFETY: the set contains only the open socket held by self
-            // and has space for every descriptor through fd.
+            // SAFETY: the set contains only open sockets held by self
+            // and has space for every descriptor through the largest.
             match unsafe { select(bound, Some(&mut set), None, None, Some(&timeout)) } {
                 Ok(0) | Err(rustix::io::Errno::INTR) => break,
                 Err(e) => return Err(e.into()),
                 Ok(_) => {
-                    if let Some(flow) = missing {
-                        self.read_port(flow, timeline)?;
-                    } else {
-                        self.read_port(0, timeline)?;
-                        self.read_port(1, timeline)?;
+                    for flow in 0..self.sockets.len() {
+                        if awaited & (1 << flow) != 0 {
+                            self.read_port(flow, timeline)?;
+                        }
                     }
                 }
             }
@@ -171,13 +178,11 @@ impl Receiver {
         if self.sockets.len() < 2 {
             return Ok(());
         }
-        if timeline.complete(MS) && timeline.wait_for_bus() {
-            self.read_port(2, timeline)?;
-        } else if let Some(flow) = timeline.missing_half() {
-            self.read_port(flow, timeline)?;
-        } else {
-            self.read_port(0, timeline)?;
-            self.read_port(1, timeline)?;
+        let awaited = timeline.awaited();
+        for flow in 0..self.sockets.len() {
+            if awaited & (1 << flow) != 0 {
+                self.read_port(flow, timeline)?;
+            }
         }
         Ok(())
     }
@@ -187,11 +192,8 @@ impl Receiver {
     // second port or let a busy socket starve playout or the stop deadline.
     pub fn receive(&mut self, timeline: &mut Timeline) -> io::Result<()> {
         let n = self.sockets.len();
-        let mut fds = [
-            PollFd::new(&self.sockets[0], PollFlags::IN),
-            PollFd::new(&self.sockets[1.min(n - 1)], PollFlags::IN),
-            PollFd::new(&self.sockets[n - 1], PollFlags::IN),
-        ];
+        let mut fds: [PollFd; 2 + AUX_FLOWS] =
+            std::array::from_fn(|i| PollFd::new(&self.sockets[i.min(n - 1)], PollFlags::IN));
         let timeout = Timespec {
             tv_sec: 0,
             tv_nsec: 20_000_000,
@@ -240,7 +242,7 @@ fn drain_available(
         // Give file capture a chance to write complete pairs before a
         // later packet in the same burst can reset the receive timeline.
         let ready =
-            (capture || timeline.depth() == MS) && timeline.complete(MS) && !timeline.needs_bus();
+            (capture || timeline.depth() == MS) && timeline.complete(MS) && !timeline.needs_aux();
         if ready || !read(timeline)? {
             break;
         }
@@ -251,23 +253,29 @@ fn drain_available(
 pub fn listen(args: &Args) -> io::Result<Receiver> {
     interactive();
     let port = args.port.unwrap_or(if args.split { 5004 } else { 16160 });
-    let bus_port = if args.buses {
-        Some(port.checked_add(4).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "first port must be at most 65531 with --buses",
-            )
-        })?)
+    // Bus on port + 4, stereo tracks 9-16 on port + 6 and port + 8.
+    let aux = if args.stereo {
+        3
     } else {
-        None
+        usize::from(args.buses)
     };
+    if aux > 0 && usize::from(port) + 2 + 2 * aux > usize::from(u16::MAX) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "first port too high for the stereo bus or track flows",
+        ));
+    }
     let mut sockets = vec![open_socket(args, port)?];
     if args.split {
         sockets.push(open_socket(args, port + 2)?);
     }
-    if let Some(bus_port) = bus_port {
-        sockets.push(open_socket(args, bus_port)?);
-        eprintln!("stereo buses on UDP {bus_port}");
+    for i in 0..aux {
+        let aux_port = port + 4 + 2 * i as u16;
+        sockets.push(open_socket(args, aux_port)?);
+        eprintln!(
+            "{} on UDP {aux_port}",
+            ["stereo buses", "stereo tracks 9-12", "stereo tracks 13-16"][i]
+        );
     }
     for socket in &sockets {
         socket.set_nonblocking(true)?;
@@ -411,25 +419,54 @@ struct Slot {
     mask: u8,
 }
 
-// Bus datagrams can precede either track port. Keep them off the track
-// timeline so a lost bus, delayed source or unrelated clock cannot advance
-// the tracks or trigger a restart. 128 ticks cover the full reorder window.
-struct BusPacket {
+// Auxiliary datagrams (buses and stereo tracks 9-16) can precede either track
+// port. Keep them off the track timeline so a lost packet, delayed source or
+// unrelated clock cannot advance the tracks or trigger a restart. 128 ticks
+// cover the full reorder window.
+struct AuxPacket {
     seq: u16,
     timestamp: u32,
     ssrc: u32,
-    frames: BusFrames,
+    frames: AuxFrames,
 }
 
-struct Buses {
-    slots: Box<[Option<BusPacket>]>,
+struct Aux {
+    // Accepted (channels, payload type) forms: the bus flow has six channels
+    // with mono tracks and eight, with the dry input, in the stereo layout.
+    forms: [(usize, u8); 2],
+    width: usize,
+    tag: u32,
+    slots: Box<[Option<AuxPacket>]>,
     received: u64,
     missing: u64,
     consecutive_gaps: u8,
 }
 
-impl Buses {
-    fn insert(&mut self, bytes: &[u8]) {
+impl Aux {
+    fn new(forms: [(usize, u8); 2], tag: u32) -> Self {
+        Self {
+            forms,
+            width: forms[0].0,
+            tag,
+            slots: (0..128).map(|_| None).collect(),
+            received: 0,
+            missing: 0,
+            consecutive_gaps: 0,
+        }
+    }
+
+    // The channel count of an acceptable datagram, if any.
+    fn accepts(&self, bytes: &[u8]) -> Option<usize> {
+        let pt = *bytes.get(1)? & 0x7f;
+        let size = |width: usize| 12 + 3 * width * MS;
+        self.forms
+            .iter()
+            .find(|&&(width, form)| bytes[0] == 0x80 && bytes.len() == size(width) && pt == form)
+            .map(|&(width, _)| width)
+    }
+
+    fn insert(&mut self, bytes: &[u8], width: usize) {
+        self.width = width;
         let seq = u16::from_be_bytes(bytes[2..4].try_into().unwrap());
         let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
         let ssrc = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
@@ -440,11 +477,16 @@ impl Buses {
         {
             return;
         }
-        let mut frames = [[0.0; BUS_CH]; MS];
-        for (out, raw) in frames.iter_mut().flatten().zip(bytes[12..].chunks_exact(3)) {
-            *out = l24(raw);
+        let mut frames = [[0.0; AUX_CH]; MS];
+        for (frame, raw) in frames
+            .iter_mut()
+            .zip(bytes[12..].chunks_exact(3 * self.width))
+        {
+            for (out, s) in frame.iter_mut().zip(raw.chunks_exact(3)) {
+                *out = l24(s);
+            }
         }
-        *slot = Some(BusPacket {
+        *slot = Some(AuxPacket {
             seq,
             timestamp,
             ssrc,
@@ -458,7 +500,11 @@ fn l24(s: &[u8]) -> f32 {
 }
 
 pub struct Timeline {
-    buses: Option<Buses>,
+    aux: [Option<Aux>; AUX_FLOWS],
+    // Track layout of the current session, from its payload type. A session
+    // never mixes layouts; a restart clears it.
+    layout: Option<u8>,
+    accept_stereo: bool,
     split: bool,
     sources: [Source; 2],
     retired: [Option<(u32, Instant)>; 2],
@@ -481,7 +527,9 @@ impl Timeline {
     pub fn new(split: bool) -> Self {
         Self {
             split,
-            buses: None,
+            aux: Default::default(),
+            layout: None,
+            accept_stereo: false,
             sources: Default::default(),
             retired: [None; 2],
             restart_probe: RestartProbe::default(),
@@ -506,59 +554,128 @@ impl Timeline {
 
     pub fn from_args(args: &Args) -> Self {
         let mut timeline = Self::new(args.split);
-        if args.buses {
-            timeline.buses = Some(Buses {
-                slots: (0..128).map(|_| None).collect(),
-                received: 0,
-                missing: 0,
-                consecutive_gaps: 0,
-            });
+        if args.buses || args.stereo {
+            let stereo = if args.stereo {
+                (STEREO_BUS_CH, PT_STEREO)
+            } else {
+                (BUS_CH, PT_MONO)
+            };
+            timeline.aux[BUS] = Some(Aux::new([(BUS_CH, PT_MONO), stereo], AUX_TAGS[BUS]));
+        }
+        timeline.accept_stereo = args.stereo;
+        if args.stereo {
+            for (aux, &tag) in timeline.aux.iter_mut().zip(&AUX_TAGS).skip(1) {
+                let form = (STEREO_CH, PT_STEREO);
+                *aux = Some(Aux::new([form, form], tag));
+            }
         }
         timeline
     }
 
     // Match all three RTP fields, including across sequence and timestamp wrap.
-    // The upper stream can anchor the buses during a lower-port outage.
-    fn bus_slot_at(&self, ts: u32) -> Option<usize> {
-        let buses = self.buses.as_ref()?;
+    // The upper stream can anchor auxiliary flows during a lower-port outage.
+    fn aux_slot_at(&self, i: usize, ts: u32) -> Option<usize> {
+        let aux = self.aux[i].as_ref()?;
         let source = if self.sources[0].last.is_some() { 0 } else { 1 };
         let (seq, stamp, _) = self.sources[source].last?;
         let ticks = (ts.wrapping_sub(stamp) as i32) / MS as i32;
         let expected = seq.wrapping_add(ticks as u16);
-        let index = usize::from(expected) % buses.slots.len();
-        let packet = buses.slots[index].as_ref()?;
-        let tag = if source == 0 { 0x40000000 } else { 0xc0000000 };
+        let index = usize::from(expected) % aux.slots.len();
+        let packet = aux.slots[index].as_ref()?;
+        let tag = if source == 0 {
+            aux.tag
+        } else {
+            aux.tag ^ 0x80000000
+        };
         (packet.seq == expected
             && packet.timestamp == ts
             && packet.ssrc == self.sources[source].ssrc? ^ tag)
             .then_some(index)
     }
 
-    fn needs_bus(&self) -> bool {
-        self.buses.is_some() && self.cursor.and_then(|ts| self.bus_slot_at(ts)).is_none()
+    fn aux_missing(&self, i: usize) -> bool {
+        self.aux[i].is_some() && self.cursor.and_then(|ts| self.aux_slot_at(i, ts)).is_none()
     }
 
-    // An active bus can use the tracks' existing reorder budget. Never
+    fn needs_aux(&self) -> bool {
+        (0..AUX_FLOWS).any(|i| self.aux_missing(i))
+    }
+
+    // Auxiliary flows still worth waiting for at the cursor, as flow bits.
+    // An active flow can use the tracks' existing reorder budget. Never
     // repeatedly hold tracks for a disconnected port or a legacy sender.
-    pub fn wait_for_bus(&self) -> bool {
-        self.buses.as_ref().is_some_and(|b| b.consecutive_gaps < 3) && self.needs_bus()
+    fn aux_awaited(&self) -> u8 {
+        let mut bits = 0;
+        for (i, aux) in self.aux.iter().enumerate() {
+            if i != BUS && !self.stereo_layout() {
+                continue;
+            }
+            if aux.as_ref().is_some_and(|a| a.consecutive_gaps < 3) && self.aux_missing(i) {
+                bits |= 1 << (2 + i);
+            }
+        }
+        bits
     }
 
-    pub fn take_buses(&mut self) -> Option<BusFrames> {
-        let slot = self.cursor.and_then(|ts| self.bus_slot_at(ts));
-        let buses = self.buses.as_mut()?;
-        if let Some(index) = slot {
-            buses.received += 1;
-            buses.consecutive_gaps = 0;
-            return buses.slots[index].take().map(|p| p.frames);
+    pub fn wait_for_aux(&self) -> bool {
+        self.aux_awaited() != 0
+    }
+
+    // Flow bits the front millisecond still needs: a missing track half,
+    // or once the tracks are complete, any active auxiliary flow.
+    pub fn awaited(&self) -> u8 {
+        if self.complete(MS) {
+            return self.aux_awaited();
         }
-        buses.consecutive_gaps = buses.consecutive_gaps.saturating_add(1);
-        buses.missing += MS as u64;
+        match self.missing_half() {
+            Some(flow) => 1 << flow,
+            None if self.split => 3,
+            None => 1,
+        }
+    }
+
+    fn take_aux(&mut self, i: usize) -> Option<AuxFrames> {
+        let slot = self.cursor.and_then(|ts| self.aux_slot_at(i, ts));
+        let aux = self.aux[i].as_mut()?;
+        if let Some(index) = slot {
+            aux.received += 1;
+            aux.consecutive_gaps = 0;
+            return aux.slots[index].take().map(|p| p.frames);
+        }
+        aux.consecutive_gaps = aux.consecutive_gaps.saturating_add(1);
+        aux.missing += MS as u64;
         None
     }
 
+    // Call before popping the millisecond these frames belong to.
+    pub fn take_buses(&mut self) -> Option<AuxFrames> {
+        self.take_aux(BUS)
+    }
+
+    // True when the current session sends tracks as left/right pairs.
+    pub fn stereo_layout(&self) -> bool {
+        self.layout == Some(PT_STEREO)
+    }
+
+    // Tracks 9-12 and 13-16 in the stereo layout. A mono session has none
+    // and counts no gaps.
+    pub fn take_stereo(&mut self) -> [Option<AuxFrames>; 2] {
+        if !self.stereo_layout() {
+            return [None, None];
+        }
+        [self.take_aux(1), self.take_aux(2)]
+    }
+
     pub fn bus_counters(&self) -> Option<(u64, u64)> {
-        self.buses.as_ref().map(|b| (b.received, b.missing))
+        self.aux[BUS].as_ref().map(|b| (b.received, b.missing))
+    }
+
+    // Packets and silent frames on the tracks 9-16 stereo flows, summed.
+    pub fn stereo_counters(&self) -> Option<(u64, u64)> {
+        let sides = self.aux[1..].iter().flatten();
+        self.aux[1]
+            .is_some()
+            .then(|| sides.fold((0, 0), |(r, m), a| (r + a.received, m + a.missing)))
     }
 
     pub fn split(&self) -> bool {
@@ -640,6 +757,12 @@ impl Timeline {
         if let Some((received, missing)) = self.bus_counters() {
             eprintln!("buses: packets={received} missing_frames={missing}");
         }
+        if let Some((received, missing)) = self.stereo_counters() {
+            eprintln!(
+                "stereo: layout={} tracks_9_16_packets={received} missing_frames={missing}",
+                if self.stereo_layout() { "lr" } else { "mono" }
+            );
+        }
         eprintln!("rx: packets={:?} missing_flow_frames={} late={} invalid={} duplicates={} resets={} leading_partial={} interval_error_us p99={} p999={} max={}",
             self.packets,self.missing,self.late,self.invalid,self.duplicates,self.restarts,self.leading_partial,
             self.jitter.percentile(990),self.jitter.percentile(999),self.jitter.max);
@@ -655,6 +778,7 @@ impl Timeline {
             }
         }
         self.frames.clear();
+        self.layout = None;
         self.sources = Default::default();
         self.restart_probe = RestartProbe::default();
         self.cursor = None;
@@ -701,24 +825,24 @@ impl Timeline {
     pub fn insert(&mut self, d: Datagram) {
         let f = d.flow;
         let b = d.bytes;
-        if f == 2 {
-            if let Some(buses) = &mut self.buses {
-                if b.len() == 12 + 3 * BUS_CH * MS && b[0] == 0x80 && b[1] & 0x7f == 96 {
-                    buses.insert(b);
-                    // A matching late packet reopens the reorder window,
-                    // including when the bus always trails the track pair.
-                    if buses.consecutive_gaps >= 3 {
-                        let ts = u32::from_be_bytes(b[4..8].try_into().unwrap());
-                        if self
-                            .cursor
-                            .is_some_and(|now| now.wrapping_sub(ts) < (100 * MS) as u32)
-                            && self.bus_slot_at(ts).is_some()
-                        {
-                            self.buses.as_mut().unwrap().consecutive_gaps = 0;
-                        }
+        if f >= 2 {
+            let i = f - 2;
+            if let Some(width) = self.aux[i].as_ref().and_then(|a| a.accepts(b)) {
+                let aux = self.aux[i].as_mut().unwrap();
+                aux.insert(b, width);
+                // A matching late packet reopens the reorder window,
+                // including when the flow always trails the track pair.
+                if aux.consecutive_gaps >= 3 {
+                    let ts = u32::from_be_bytes(b[4..8].try_into().unwrap());
+                    if self
+                        .cursor
+                        .is_some_and(|now| now.wrapping_sub(ts) < (100 * MS) as u32)
+                        && self.aux_slot_at(i, ts).is_some()
+                    {
+                        self.aux[i].as_mut().unwrap().consecutive_gaps = 0;
                     }
-                    return;
                 }
+                return;
             }
             self.invalid += 1;
             return;
@@ -726,7 +850,7 @@ impl Timeline {
         let width = if self.split { 8 } else { CH };
         if b.len() <= 12
             || b[0] != 0x80
-            || b[1] & 0x7f != 96
+            || (b[1] & 0x7f != PT_MONO && !(self.accept_stereo && b[1] & 0x7f == PT_STEREO))
             || (b.len() - 12) % (3 * width) != 0
             || (self.split && b.len() != PAIRED_PACKET_SIZE)
             || b.len() > 12 + 256 * CH * 3
@@ -757,6 +881,12 @@ impl Timeline {
         } else if self.split && diff % MS as i32 != 0 {
             // Relative alignment survives arbitrary RTP start times and
             // u32 rollover. Never interleave two different sample grids.
+            self.invalid += 1;
+            return;
+        }
+        // One layout per session. A sender switches only with a new SSRC.
+        let pt = b[1] & 0x7f;
+        if *self.layout.get_or_insert(pt) != pt {
             self.invalid += 1;
             return;
         }
@@ -867,9 +997,20 @@ impl Timeline {
 
 #[cfg(test)]
 pub fn test_packet(q: &mut Timeline, flow: usize, n: u32) {
+    test_packet_pt(q, flow, n, PT_MONO);
+}
+
+// Tracks 1-8 as L/R pairs: channel c of the stereo layout reads (c + 1) / 128.
+#[cfg(test)]
+pub fn stereo_packet(q: &mut Timeline, flow: usize, n: u32) {
+    test_packet_pt(q, flow, n, PT_STEREO);
+}
+
+#[cfg(test)]
+fn test_packet_pt(q: &mut Timeline, flow: usize, n: u32, pt: u8) {
     let mut bytes = [0; 12 + MS * 8 * 3];
     bytes[0] = 0x80;
-    bytes[1] = 96;
+    bytes[1] = pt;
     bytes[2..4].copy_from_slice(&(n as u16).to_be_bytes());
     bytes[4..8].copy_from_slice(&n.wrapping_mul(MS as u32).to_be_bytes());
     bytes[11] = flow as u8 + 1;
@@ -954,7 +1095,7 @@ mod tests {
                 456,
                 12,
             );
-            assert!(q.needs_bus());
+            assert!(q.needs_aux());
             // An unrelated marker on the bus port cannot reset the pair.
             b[1] |= 128;
             inject(&mut q, 2, &b);
@@ -1358,5 +1499,29 @@ mod tests {
         send(&mut q, 0, 3, 0, 1, 0x10);
         assert_eq!(q.restarts, 2);
         assert_eq!(q.pop()[2], 0.125);
+    }
+
+    #[test]
+    fn stereo_layout_needs_a_stereo_receiver_and_never_mixes_within_a_session() {
+        use clap::Parser;
+        // A 16- or 22-channel receiver must not read L/R pairs as mono tracks.
+        let mut q = Timeline::new(true);
+        stereo_packet(&mut q, 0, 0);
+        assert_eq!((q.invalid, q.depth()), (1, 0));
+
+        let args = Args::parse_from(["spante-rx", "--null", "--split", "--buses", "--stereo"]);
+        let mut q = Timeline::from_args(&args);
+        stereo_packet(&mut q, 0, 0);
+        assert!(q.stereo_layout());
+        // The same session cannot switch to mono on either port.
+        test_packet(&mut q, 1, 0);
+        test_packet(&mut q, 0, 1);
+        assert_eq!(q.invalid, 2);
+        stereo_packet(&mut q, 1, 0);
+        assert!(q.complete(MS));
+        // A restart with a new source takes the new layout.
+        send(&mut q, 0, 77, 0, 4800, 16);
+        assert_eq!(q.restarts, 1);
+        assert!(!q.stereo_layout());
     }
 }

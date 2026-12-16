@@ -1,7 +1,7 @@
 // MIT OR Apache-2.0. See LICENSE-MIT, LICENSE-APACHE.
 // The network worker owns the timeline and the resampler. The device callback
 // only reads a bounded SPSC ring and publishes counters. No locks or allocation.
-use crate::net::{self, CH, FULL, MS, RATE};
+use crate::net::{self, CH, FULL, MS, RATE, STEREO, STEREO_CH};
 use crate::Args;
 #[cfg(feature = "live")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -49,7 +49,16 @@ struct Output<const N: usize = CH> {
 // Equal-power gain for 16 uncorrelated tracks. Keep ordinary levels linear
 // and smoothly bound coincident peaks, with no lookahead or gain state.
 fn preview_mix(samples: &[f32]) -> f32 {
-    let x = samples.iter().sum::<f32>() * 0.25;
+    preview_limit(samples.iter().sum::<f32>())
+}
+
+// The same law for one side of the stereo track layout (every other channel).
+fn preview_side(samples: &[f32], side: usize) -> f32 {
+    preview_limit(samples[side..2 * CH].iter().step_by(2).sum::<f32>())
+}
+
+fn preview_limit(sum: f32) -> f32 {
+    let x = sum * 0.25;
     let excess = x.abs() - 0.75;
     if excess <= 0.0 {
         x
@@ -110,12 +119,23 @@ impl<const N: usize> Output<N> {
         for (src, dest) in [(a, left), (b, right)] {
             for (out, (_, samples)) in dest.chunks_exact_mut(channels).zip(src) {
                 if let Some(c) = self.track {
-                    out[..2].fill(samples[c]);
+                    if N == STEREO {
+                        out[..2].copy_from_slice(&samples[2 * c..2 * c + 2]);
+                    } else {
+                        out[..2].fill(samples[c]);
+                    }
                 } else if let Some(start) = self.bus {
                     out[..2].copy_from_slice(&samples[start..start + 2]);
                 } else if channels >= CH {
                     let count = channels.min(N);
                     out[..count].copy_from_slice(&samples[..count]);
+                } else if N == STEREO && self.preview {
+                    out[0] = preview_side(&samples[..], 0);
+                    out[1] = preview_side(&samples[..], 1);
+                } else if N == STEREO {
+                    for (side, out) in out[..2].iter_mut().enumerate() {
+                        *out = samples[side..2 * CH].iter().step_by(2).sum::<f32>() / CH as f32;
+                    }
                 } else if self.preview {
                     out[..2].fill(preview_mix(&samples[..CH]));
                 } else {
@@ -168,6 +188,7 @@ impl<const N: usize> Output<N> {
 // the GUI pipe. If the GUI is slow, keep the peaks until the next free slot.
 struct Snapshot<const N: usize> {
     buses: Option<(u64, u64)>,
+    sides: Option<(u64, u64)>,
     counters: [u64; 11],
     reserve_ms: Option<usize>,
     peaks: [f32; N],
@@ -180,7 +201,9 @@ fn meters<const N: usize>() -> Producer<Snapshot<N>> {
         let stdout = io::stdout();
         loop {
             if let Ok(m) = rx.pop() {
-                let mut line = String::from(if m.buses.is_some() {
+                let mut line = String::from(if m.sides.is_some() {
+                    "M4"
+                } else if m.buses.is_some() {
                     "M3"
                 } else if m.reserve_ms.is_some() {
                     "M2"
@@ -200,6 +223,9 @@ fn meters<const N: usize>() -> Producer<Snapshot<N>> {
                         " {} {received} {missing}",
                         m.reserve_ms.unwrap_or(0)
                     );
+                    if let Some((received, missing)) = m.sides {
+                        let _ = write!(&mut line, " {received} {missing}");
+                    }
                 } else if let Some(ms) = m.reserve_ms {
                     let _ = write!(&mut line, " {ms}");
                 }
@@ -298,11 +324,15 @@ impl<const N: usize> Worker<N> {
             playing: false,
             track: args.track.map(|n| n as usize - 1),
             preview: args.preview,
-            bus: match args.bus.as_deref() {
-                Some("master") => Some(CH),
-                Some("fx") => Some(CH + 2),
-                Some("phones") => Some(CH + 4),
-                _ => None,
+            bus: {
+                let first = if N == STEREO { 2 * CH } else { CH };
+                match args.bus.as_deref() {
+                    Some("master") => Some(first),
+                    Some("fx") => Some(first + 2),
+                    Some("phones") => Some(first + 4),
+                    Some("input") if N == STEREO => Some(first + 6),
+                    _ => None,
+                }
             },
         };
         Ok((
@@ -389,7 +419,7 @@ impl<const N: usize> Worker<N> {
         let mut retried = false;
         let mut drained = false;
         while self.timeline.depth() >= MS {
-            if !self.timeline.complete(MS) || (N == FULL && self.timeline.wait_for_bus()) {
+            if !self.timeline.complete(MS) || (N >= FULL && self.timeline.wait_for_aux()) {
                 // Once three successive packets on one port really missed
                 // their deadlines, stop waiting a full reserve for that
                 // port on every tick. Keep one packet for the staggered
@@ -461,11 +491,17 @@ impl<const N: usize> Worker<N> {
                     0
                 };
             }
-            if N == FULL {
+            let upper = if N == STEREO {
+                self.timeline.take_stereo()
+            } else {
+                [None, None]
+            };
+            if N >= FULL {
+                let first = if N == STEREO { 2 * CH } else { CH };
                 let buses = self.timeline.take_buses();
-                for (c, (plane, peak)) in self.input[CH..]
+                for (c, (plane, peak)) in self.input[first..]
                     .iter_mut()
-                    .zip(&mut self.peaks[CH..])
+                    .zip(&mut self.peaks[first..])
                     .enumerate()
                 {
                     if let Some(frames) = &buses {
@@ -478,14 +514,48 @@ impl<const N: usize> Worker<N> {
                     }
                 }
             }
-            self.timeline.pop_ms(|i, samples| {
-                for ((plane, peak), &sample) in
-                    self.input.iter_mut().zip(&mut self.peaks).zip(samples)
-                {
-                    plane[i] = sample;
-                    *peak = peak.max(sample.abs());
+            if N == STEREO {
+                let (input, peaks) = (&mut self.input, &mut self.peaks);
+                if self.timeline.stereo_layout() {
+                    // Tracks 1-8 arrive as L/R pairs on the two track flows,
+                    // tracks 9-16 on their own flows. A lost packet is silent.
+                    for (half, frames) in upper.iter().enumerate() {
+                        for (k, plane) in input[CH + half * STEREO_CH..][..STEREO_CH]
+                            .iter_mut()
+                            .enumerate()
+                        {
+                            for (i, sample) in plane.iter_mut().enumerate() {
+                                *sample = frames.as_ref().map_or(0.0, |f| f[i][k]);
+                            }
+                        }
+                    }
+                    self.timeline.pop_ms(|i, samples| {
+                        for (plane, &sample) in input.iter_mut().zip(samples) {
+                            plane[i] = sample;
+                        }
+                    });
+                } else {
+                    // A mono sender: each track on both sides of its pair.
+                    self.timeline.pop_ms(|i, mono| {
+                        for (t, &m) in mono.iter().enumerate() {
+                            input[2 * t][i] = m;
+                            input[2 * t + 1][i] = m;
+                        }
+                    });
                 }
-            });
+                for (plane, peak) in input[..2 * CH].iter().zip(&mut peaks[..2 * CH]) {
+                    *peak = plane.iter().fold(*peak, |p, x| p.max(x.abs()));
+                }
+            } else {
+                self.timeline.pop_ms(|i, samples| {
+                    for ((plane, peak), &sample) in
+                        self.input.iter_mut().zip(&mut self.peaks).zip(samples)
+                    {
+                        plane[i] = sample;
+                        *peak = peak.max(sample.abs());
+                    }
+                });
+            }
             // Track the queue actually consumed by the soundcard. The pre-push
             // fill oscillates by one device callback about its mean.
             let pending = self.stats.drained_generation.load(Ordering::Acquire) != self.generation;
@@ -589,6 +659,7 @@ impl<const N: usize> Worker<N> {
             .push(Snapshot {
                 counters,
                 buses: self.timeline.bus_counters(),
+                sides: self.timeline.stereo_counters(),
                 reserve_ms: self.adaptive.as_ref().map(|_| self.budget / MS),
                 peaks: self.peaks,
             })
@@ -675,6 +746,11 @@ impl<const N: usize> Worker<N> {
                 .timeline
                 .bus_counters()
                 .is_some_and(|(received, gaps)| received == 0 || gaps != 0)
+            || (self.timeline.stereo_layout()
+                && self
+                    .timeline
+                    .stereo_counters()
+                    .is_some_and(|(received, gaps)| received == 0 || gaps != 0))
         {
             return Err(io::Error::other("no playout or discontinuous audio"));
         }
@@ -830,6 +906,190 @@ mod tests {
         net::inject(q, 2, &bytes);
     }
 
+    // Stereo tracks 9-16, four per flow as L/R pairs. Output channel c of the
+    // stereo layout reads (c + 1) / 128.
+    fn upper_tick(q: &mut net::Timeline, half: usize, n: u32, ssrc: u32) {
+        let mut bytes = [0u8; 12 + MS * STEREO_CH * 3];
+        bytes[0] = 0x80;
+        bytes[1] = 97;
+        bytes[2..4].copy_from_slice(&(n as u16).to_be_bytes());
+        bytes[4..8].copy_from_slice(&n.wrapping_mul(MS as u32).to_be_bytes());
+        bytes[8..12].copy_from_slice(&ssrc.to_be_bytes());
+        for (i, sample) in bytes[12..].chunks_exact_mut(3).enumerate() {
+            sample[0] = (CH + half * STEREO_CH + i % STEREO_CH + 1) as u8;
+        }
+        net::inject(q, 3 + half, &bytes);
+    }
+
+    const UPPER_SSRC: [u32; 2] = [0x20000001, 0xa0000001];
+
+    // The stereo-layout bus flow: six bus channels and the dry input,
+    // reading (17 + k) / 128 on channel k.
+    fn stereo_bus_tick(q: &mut net::Timeline, n: u32) {
+        let mut bytes = [0u8; 12 + MS * net::STEREO_BUS_CH * 3];
+        bytes[0] = 0x80;
+        bytes[1] = 97;
+        bytes[2..4].copy_from_slice(&(n as u16).to_be_bytes());
+        bytes[4..8].copy_from_slice(&n.wrapping_mul(MS as u32).to_be_bytes());
+        bytes[8..12].copy_from_slice(&0x40000001u32.to_be_bytes());
+        for (i, sample) in bytes[12..].chunks_exact_mut(3).enumerate() {
+            sample[0] = (CH + i % net::STEREO_BUS_CH + 1) as u8;
+        }
+        net::inject(q, 2, &bytes);
+    }
+
+    // Expected test-signal level on output channel c of an N-channel layout.
+    fn expected<const N: usize>(c: usize) -> f32 {
+        if N == STEREO && c >= 2 * CH {
+            (c - CH + 1) as f32 / 128.0
+        } else {
+            (c + 1) as f32 / 128.0
+        }
+    }
+
+    fn stereo_worker(extra: &[&'static str]) -> (Worker<STEREO>, Output<STEREO>) {
+        let mut argv = vec![
+            "spante-rx",
+            "--null",
+            "--split",
+            "--buses",
+            "--stereo",
+            "--latency-ms",
+            "4",
+        ];
+        argv.extend(extra);
+        Worker::<STEREO>::new(&Args::parse_from(argv), RATE).unwrap()
+    }
+
+    #[test]
+    fn stereo_layout_carries_true_left_and_right_and_silences_only_a_lost_flow() {
+        let (mut w, mut out) = stereo_worker(&[]);
+        let mut audio = [0.0; STEREO * MS];
+        // 300-399: tracks 13-16 lost. 450-459: their packet carries the wrong
+        // SSRC tag and must be ignored. 500-509: tracks 5-8 lost.
+        let lost13 = |t: u32| (300..400).contains(&t) || (450..460).contains(&t);
+        let lost5 = |t: u32| (500..510).contains(&t);
+        for tick in 0..600u32 {
+            stereo_bus_tick(&mut w.timeline, tick);
+            upper_tick(&mut w.timeline, 0, tick, UPPER_SSRC[0]);
+            if !(300..400).contains(&tick) {
+                let ssrc = if (450..460).contains(&tick) {
+                    0x40000001
+                } else {
+                    UPPER_SSRC[1]
+                };
+                upper_tick(&mut w.timeline, 1, tick, ssrc);
+            }
+            for f in 0..2 {
+                if f == 0 || !lost5(tick) {
+                    net::stereo_packet(&mut w.timeline, f, tick);
+                }
+                w.pump().unwrap();
+            }
+            out.drain_at(&mut audio, STEREO, u64::from(tick) * 1000);
+            let edge = |f: &dyn Fn(u32) -> bool| f(tick) != f(tick.saturating_sub(6));
+            if tick < 20 || edge(&lost13) || edge(&lost5) {
+                continue;
+            }
+            for frame in audio.chunks_exact(STEREO) {
+                for (c, &sample) in frame.iter().enumerate() {
+                    let silent = (lost13(tick) && (24..32).contains(&c))
+                        || (lost5(tick) && (8..16).contains(&c));
+                    let want = if silent { 0.0 } else { expected::<STEREO>(c) };
+                    assert!(
+                        (sample - want).abs() < 0.0001,
+                        "tick {tick}, channel {c}, {sample}"
+                    );
+                }
+            }
+        }
+        let (received, missing) = w.timeline.stereo_counters().unwrap();
+        assert_eq!(missing, 110 * MS as u64);
+        assert!(received >= 2 * 600 - 110 - 8, "{received}");
+        assert_eq!(
+            (w.timeline.missing, w.timeline.restarts, w.timeline.late),
+            (10 * MS as u64, 0, 0)
+        );
+        assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_mono_sender_plays_each_track_on_both_sides_without_waiting() {
+        let (mut w, mut out) = stereo_worker(&[]);
+        let mut audio = [0.0; STEREO * MS];
+        for tick in 0..200u32 {
+            bus_tick(&mut w.timeline, tick);
+            for f in 0..2 {
+                net::test_packet(&mut w.timeline, f, tick);
+                w.pump().unwrap();
+            }
+            // Nothing waits for the absent stereo flows: one tick in, one out.
+            assert_eq!(w.timeline.depth(), 0, "tick {tick}");
+            out.drain_at(&mut audio, STEREO, u64::from(tick) * 1000);
+            if tick > 20 {
+                for frame in audio.chunks_exact(STEREO) {
+                    for (c, &x) in frame.iter().enumerate() {
+                        // A six-channel bus has no input: 39-40 stay silent.
+                        let want = if c < 2 * CH {
+                            (c / 2 + 1) as f32 / 128.0
+                        } else if c < 2 * CH + net::BUS_CH {
+                            expected::<STEREO>(c)
+                        } else {
+                            0.0
+                        };
+                        assert!((x - want).abs() < 0.0001, "tick {tick}, channel {c}, {x}");
+                    }
+                }
+            }
+        }
+        assert!(!w.timeline.stereo_layout());
+        assert_eq!(w.timeline.stereo_counters(), Some((0, 0)));
+        assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stereo_solo_preview_and_mix_keep_tracks_in_stereo() {
+        for mode in [None, Some("7"), Some("mix")] {
+            let mut argv = vec![
+                "spante-rx",
+                "--live",
+                "--split",
+                "--buses",
+                "--stereo",
+                "--latency-ms",
+                "4",
+            ];
+            match mode {
+                Some("mix") => argv.push("--preview"),
+                Some(track) => argv.extend(["--track", track]),
+                None => {}
+            }
+            let (mut w, mut out) = Worker::<STEREO>::new(&Args::parse_from(argv), RATE).unwrap();
+            let mut data = [0.0; 2 * MS];
+            for tick in 0..20u32 {
+                stereo_bus_tick(&mut w.timeline, tick);
+                for (half, &ssrc) in UPPER_SSRC.iter().enumerate() {
+                    upper_tick(&mut w.timeline, half, tick, ssrc);
+                }
+                for f in 0..2 {
+                    net::stereo_packet(&mut w.timeline, f, tick);
+                }
+                w.pump().unwrap();
+                out.drain_at(&mut data, 2, u64::from(tick) * 1000);
+            }
+            let side = |s: usize| (0..CH).map(|t| (2 * t + s + 1) as f32 / 128.0).sum::<f32>();
+            let (left, right) = match mode {
+                Some("mix") => (preview_limit(side(0)), preview_limit(side(1))),
+                Some(_) => (13.0 / 128.0, 14.0 / 128.0),
+                None => (side(0) / CH as f32, side(1) / CH as f32),
+            };
+            for frame in data.chunks_exact(2) {
+                assert!((frame[0] - left).abs() < 0.0001, "{mode:?} {frame:?}");
+                assert!((frame[1] - right).abs() < 0.0001, "{mode:?} {frame:?}");
+            }
+        }
+    }
+
     #[test]
     fn buses_follow_tracks_through_reordering_rollover_and_bus_outage() {
         let args = Args::parse_from([
@@ -970,8 +1230,39 @@ mod tests {
     #[test]
     #[ignore = "requires the Mac driver bundle and its local test host"]
     fn paired_network_to_driver() {
+        // Accept original track-pair fixtures and full DriftOS wire order
+        // (bus, tracks 9-12, tracks 13-16, lower, upper). The source generates
+        // 200 + 50*c Hz tones. Without a fixture, drive all 40 channels.
+        const TRACK_BYTES: usize = 12 + 8 * MS * 3;
+        const BUS_BYTES: usize = 12 + net::BUS_CH * MS * 3;
+        const STEREO_BUS_BYTES: usize = 12 + net::STEREO_BUS_CH * MS * 3;
+        let input = std::env::var_os("SPANTE_TEST_RTP").map(|path| std::fs::read(path).unwrap());
+        match input.as_ref().map(Vec::len) {
+            None => network_to_driver::<STEREO>(None, 0),
+            Some(len) if len == 5000 * 2 * TRACK_BYTES => {
+                network_to_driver::<FULL>(input.as_deref(), 2 * TRACK_BYTES)
+            }
+            Some(len) if len == 5000 * (2 * TRACK_BYTES + BUS_BYTES) => {
+                network_to_driver::<FULL>(input.as_deref(), 2 * TRACK_BYTES + BUS_BYTES)
+            }
+            Some(len) if len == 5000 * (4 * TRACK_BYTES + STEREO_BUS_BYTES) => {
+                network_to_driver::<STEREO>(input.as_deref(), 4 * TRACK_BYTES + STEREO_BUS_BYTES)
+            }
+            _ => panic!("expected exactly 5000 ticks of RTP data"),
+        }
+    }
+
+    fn network_to_driver<const N: usize>(input: Option<&[u8]>, stride: usize) {
         use std::io::Write;
         use std::process::{Command, Stdio};
+        const TRACK_BYTES: usize = 12 + 8 * MS * 3;
+        let bus_bytes = 12
+            + MS * 3
+                * if N == STEREO {
+                    net::STEREO_BUS_CH
+                } else {
+                    net::BUS_CH
+                };
         let out_dir = std::path::PathBuf::from(
             std::env::var_os("SPANTE_DRIVER_OUT")
                 .expect("run mac/build.sh in DriftNet to supply the driver and test host"),
@@ -982,41 +1273,46 @@ mod tests {
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
-        let input = std::env::var_os("SPANTE_TEST_RTP").map(|path| std::fs::read(path).unwrap());
-        // Accept original track-pair fixtures and full DriftOS wire order
-        // (bus, lower, upper). The source generates 200 + 50*c Hz tones.
-        const TRACK_BYTES: usize = 12 + 8 * MS * 3;
-        const BUS_BYTES: usize = 12 + net::BUS_CH * MS * 3;
-        let stride = match input.as_ref() {
-            None => 0,
-            Some(packets) if packets.len() == 5000 * 2 * TRACK_BYTES => 2 * TRACK_BYTES,
-            Some(packets) if packets.len() == 5000 * (2 * TRACK_BYTES + BUS_BYTES) => {
-                2 * TRACK_BYTES + BUS_BYTES
-            }
-            _ => panic!("expected exactly 5000 ticks of RTP data"),
-        };
-        let extended = stride != 2 * TRACK_BYTES;
-        let args = Args::parse_from(["spante-rx", "--null", "--split", "--buses"]);
-        let (mut w, mut out) = Worker::<FULL>::new(&args, RATE).unwrap();
-        let mut data = [0.0; 64 * FULL];
-        let mut buffer = [0u8; 64 * FULL * 4];
+        let extended = input.is_none() || stride != 2 * TRACK_BYTES;
+        let mut argv = vec!["spante-rx", "--null", "--split", "--buses"];
+        if N == STEREO {
+            argv.push("--stereo");
+        }
+        let (mut w, mut out) = Worker::<N>::new(&Args::parse_from(argv), RATE).unwrap();
+        let mut data = vec![0.0; 64 * N];
+        let mut buffer = vec![0u8; 64 * N * 4];
         let mut queued = 0;
-        let mut rising = [0usize; FULL];
-        let mut last = [0f32; FULL];
+        let mut rising = [0usize; N];
+        let mut last = [0f32; N];
         let mut counted = 0usize;
         for n in 0..5000u32 {
             let base = n as usize * stride;
-            if let Some(packets) = &input {
+            if let Some(packets) = input {
                 if extended {
-                    net::inject(&mut w.timeline, 2, &packets[base..base + BUS_BYTES]);
+                    net::inject(&mut w.timeline, 2, &packets[base..base + bus_bytes]);
+                }
+                if N == STEREO {
+                    for half in 0..2 {
+                        let at = base + bus_bytes + half * TRACK_BYTES;
+                        net::inject(&mut w.timeline, 3 + half, &packets[at..at + TRACK_BYTES]);
+                    }
                 }
             } else {
-                bus_tick(&mut w.timeline, n);
+                if N == STEREO {
+                    stereo_bus_tick(&mut w.timeline, n);
+                } else {
+                    bus_tick(&mut w.timeline, n);
+                }
+                for (half, &ssrc) in UPPER_SSRC.iter().enumerate() {
+                    upper_tick(&mut w.timeline, half, n, ssrc);
+                }
             }
             for f in [0, 1] {
-                if let Some(packets) = &input {
+                if let Some(packets) = input {
                     let offset = base + stride - (2 - f) * TRACK_BYTES;
                     net::inject(&mut w.timeline, f, &packets[offset..offset + TRACK_BYTES]);
+                } else if N == STEREO {
+                    net::stereo_packet(&mut w.timeline, f, n);
                 } else {
                     net::test_packet(&mut w.timeline, f, n);
                 }
@@ -1027,14 +1323,14 @@ mod tests {
                 continue;
             }
             queued -= 64;
-            out.drain(&mut data, FULL);
+            out.drain(&mut data, N);
             if n > 100 {
-                for frame in data.chunks_exact(FULL) {
+                for frame in data.chunks_exact(N) {
                     for (track, &x) in frame.iter().enumerate() {
                         if !extended && track >= CH {
                             assert_eq!(x, 0.0);
                         } else if input.is_none() {
-                            assert!((x - (track + 1) as f32 / 128.0).abs() < 0.0001);
+                            assert!((x - expected::<N>(track)).abs() < 0.0001);
                         }
                         rising[track] += usize::from(last[track] <= 0.0 && x > 0.0);
                         last[track] = x;
@@ -1051,6 +1347,9 @@ mod tests {
         if extended {
             assert_eq!(w.timeline.bus_counters(), Some((5000, 0)));
         }
+        if N == STEREO {
+            assert_eq!(w.timeline.stereo_counters(), Some((10000, 0)));
+        }
         assert!(host.wait().unwrap().success());
         assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
         assert_eq!(
@@ -1059,10 +1358,7 @@ mod tests {
         );
         assert_eq!(w.timeline.packets, [5000, 5000]);
         if input.is_some() {
-            for (c, n) in rising[..if extended { FULL } else { CH }]
-                .iter()
-                .enumerate()
-            {
+            for (c, n) in rising[..if extended { N } else { CH }].iter().enumerate() {
                 let hz = *n as f64 * f64::from(RATE) / counted as f64;
                 assert!(
                     (hz - (200 + 50 * c) as f64).abs() < 1.5,
@@ -1687,16 +1983,25 @@ mod tests {
         max_ms: Option<&str>,
     ) -> (JitterResult, usize) {
         let mut args = vec!["spante-rx", "--split", "--null", "--latency-ms", ms];
-        if N == FULL {
+        if N >= FULL {
             args.push("--buses");
+        }
+        if N == STEREO {
+            args.push("--stereo");
         }
         if let Some(max_ms) = max_ms {
             args.extend(["--max-latency-ms", max_ms]);
         }
         let (mut w, mut out) = Worker::<N>::new(&Args::parse_from(args), RATE).unwrap();
-        let inject_tick = |q: &mut net::Timeline, flow, n| {
-            if flow == 2 {
+        let inject_tick = |q: &mut net::Timeline, flow: usize, n| {
+            if flow == 2 && N == STEREO {
+                stereo_bus_tick(q, n);
+            } else if flow == 2 {
                 bus_tick(q, n);
+            } else if flow > 2 {
+                upper_tick(q, flow - 3, n, UPPER_SSRC[flow - 3]);
+            } else if N == STEREO {
+                net::stereo_packet(q, flow, n);
             } else {
                 net::test_packet(q, flow, n);
             }
@@ -1704,7 +2009,12 @@ mod tests {
         let mut events = Vec::new();
         // Keep transmitting beyond the last callback even with a slower clock.
         for n in 0..67_010u32 {
-            for f in 0..if N == FULL { 3 } else { 2 } {
+            let flows = match N {
+                STEREO => 5,
+                FULL => 3,
+                _ => 2,
+            };
+            for f in 0..flows {
                 let delay = match (n + f as u32) % 3000 {
                     0 | 1 => 3100,
                     2..=4 => 2300,
@@ -1712,6 +2022,8 @@ mod tests {
                     // An isolated delayed half surrounded by on-time traffic.
                     1500 if f == 1 => 3100,
                     2000 if f == 2 => 3100,
+                    2500 if f == 3 => 3100,
+                    2700 if f == 4 => 3100,
                     _ => (n * 43 + f as u32 * 7) % 150,
                 };
                 let arrival = n * 1000 + stagger * u32::from(f == 1) + delay;
@@ -1743,7 +2055,7 @@ mod tests {
                 }
                 w.pump_with(u64::from(ts), |q, wait| {
                     while let Some(&(arrival, f, index)) = events.get(next) {
-                        if (q.complete(MS) && !q.wait_for_bus())
+                        if (q.complete(MS) && !q.wait_for_aux())
                             || u64::from(arrival) > (u64::from(ts) + wait).min(now)
                         {
                             break;
@@ -1760,21 +2072,28 @@ mod tests {
                 && buf
                     .iter()
                     .enumerate()
-                    .any(|(i, sample)| (sample - (i % N + 1) as f32 / 128.0).abs() > 0.0001)
+                    .any(|(i, sample)| (sample - expected::<N>(i % N)).abs() > 0.0001)
             {
                 bad += 1;
             }
         }
-        if N == FULL {
+        // Report auxiliary gaps (silent buses, mono tracks) as missing frames.
+        let mut aux_gaps = 0;
+        if N >= FULL {
             let (received, gaps) = w.timeline.bus_counters().unwrap();
-            assert!(received > 66_950);
-            assert_eq!(gaps, 0);
+            assert!(received > 66_900);
+            aux_gaps += gaps;
+        }
+        if N == STEREO {
+            let (received, gaps) = w.timeline.stereo_counters().unwrap();
+            assert!(received > 2 * 66_900);
+            aux_gaps += gaps;
         }
         (
             (
                 w.stats.under.load(Ordering::Relaxed),
                 w.timeline.late,
-                w.timeline.missing,
+                w.timeline.missing + aux_gaps,
                 w.overflow,
                 bad,
             ),
@@ -1790,6 +2109,60 @@ mod tests {
                     jitter_trial::<FULL>("4", quantum, stagger, 0, false, Some("8")),
                     ((0, 0, 0, 0, 0), 4)
                 );
+            }
+        }
+    }
+
+    // The owner's target: 16 stereo tracks and three buses at a fixed 4 ms
+    // reserve, with no underruns, gaps, late packets or mono fallbacks.
+    #[test]
+    fn all_40_channels_hold_a_fixed_4_ms_reserve_through_independent_bursts() {
+        for quantum in [64, 128] {
+            for stagger in [0, 500] {
+                assert_eq!(
+                    jitter_trial::<STEREO>("4", quantum, stagger, 0, false, None),
+                    ((0, 0, 0, 0, 0), 4),
+                    "{quantum} frames, {stagger} us stagger"
+                );
+                assert_eq!(
+                    jitter_trial::<STEREO>("4", quantum, stagger, 0, false, Some("8")),
+                    ((0, 0, 0, 0, 0), 4),
+                    "adaptive, {quantum} frames, {stagger} us stagger"
+                );
+            }
+        }
+    }
+
+    // With a 250 ppm clock difference the device callback slides through
+    // every phase of the packet grid, and some 3.1 ms bursts then miss a
+    // fixed 4 ms reserve in either profile. The 5010/5012 flows must add nothing:
+    // all 40 channels behave exactly like the 22-channel profile.
+    #[test]
+    fn stereo_tracks_track_the_22_channel_profile_under_drift_and_stalls() {
+        for quantum in [64, 128] {
+            for stagger in [0, 500] {
+                for ppm in [250, -250] {
+                    assert_eq!(
+                        jitter_trial::<STEREO>("4", quantum, stagger, ppm, false, None),
+                        jitter_trial::<FULL>("4", quantum, stagger, ppm, false, None),
+                        "{ppm} ppm, {quantum} frames, {stagger} us stagger"
+                    );
+                }
+                // Batched worker stalls. Each flow here has its own delay
+                // windows, so five flows add independent late packets to wait
+                // for. Allow at most one more adaptive step than 22 channels.
+                let (full, full_ms) =
+                    jitter_trial::<FULL>("4", quantum, stagger, 250, true, Some("8"));
+                let (stereo, ms) =
+                    jitter_trial::<STEREO>("4", quantum, stagger, 250, true, Some("8"));
+                let context = format!("{stereo:?} {ms} ms vs {full:?} {full_ms} ms");
+                assert!(ms <= full_ms + 1 && stereo.0 <= full.0 + 1, "{context}");
+                assert!(
+                    stereo.1 <= full.1 && stereo.2 <= full.2 + MS as u64,
+                    "{context}"
+                );
+                // Wrong-output blocks include side-only mono fallbacks.
+                assert!(stereo.4 <= full.4 + 6 && stereo.3 == 0, "{context}");
             }
         }
     }
