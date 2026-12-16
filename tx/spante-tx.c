@@ -1,6 +1,7 @@
 // spante-tx: 16ch test tones for v0 or the paired DriftOS flows, optionally
 // with stereo buses (-B) and the stereo layout (-S): 16 tracks as true L/R
 // pairs on four flows (payload type 97) and the dry input on the bus flow.
+// -N sends the same layout at 44.1 kHz (payload type 98), like DriftOS.
 // Sends RTP+L24 multicast, paced in real time, and writes the transmitted
 // int32LE frames to a reference file for the bit-exact proof gate.
 // MIT OR Apache-2.0. See LICENSE-MIT, LICENSE-APACHE.
@@ -45,7 +46,8 @@ static int request_periodic(void) {
 #define INPUT_CH 2
 #define FLOW_CH 8
 #define MAX_CH (2 * CH + BUS_CH + INPUT_CH)
-#define RATE 48000
+/* 48 kHz, or the engine's own 44.1 kHz with -N. */
+static int RATE = 48000;
 
 static uint64_t now_ns(void) {
   struct timespec ts;
@@ -77,10 +79,14 @@ int main(int argc, char **argv) {
   int port = 0, secs = 20, fpp = 24, ttl = 1, opt;
   int port_set = 0;
   int split = 0, periodic = 0, gap = 0, bus_gap = 0, buses = 0, stereo = 0, upper_gap = 0;
-  while ((opt = getopt(argc, argv, "BRGHSKsg:p:d:f:t:r:")) != -1) {
+  while ((opt = getopt(argc, argv, "BRGHSKNsg:p:d:f:t:r:")) != -1) {
     switch (opt) {
     case 'S':
       stereo = 1;
+      break;
+    case 'N':
+      stereo = 1;
+      RATE = 44100;
       break;
     case 'K':
       upper_gap = 1;
@@ -120,7 +126,7 @@ int main(int argc, char **argv) {
       refpath = optarg;
       break;
     default:
-      fprintf(stderr, "usage: spante-tx [-R] [-G] [-s [-B [-H] [-S [-K]]]] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
+      fprintf(stderr, "usage: spante-tx [-R] [-G] [-s [-B [-H] [-S|-N [-K]]]] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
       return 1;
     }
   }
@@ -144,7 +150,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (stereo && !buses) {
-    fprintf(stderr, "-S needs -s -B\n");
+    fprintf(stderr, "-S and -N need -s -B\n");
     return 1;
   }
   if (upper_gap && (!stereo || refpath || gap)) {
@@ -155,7 +161,7 @@ int main(int argc, char **argv) {
      channels and, in the stereo layout, the dry input L/R. */
   const int tracks = stereo ? 2 * CH : CH;
   const int channels = tracks + (buses ? BUS_CH : 0) + (stereo ? INPUT_CH : 0);
-  const uint8_t pt = stereo ? 97 : 96;
+  const uint8_t pt = RATE == 44100 ? 98 : stereo ? 97 : 96;
   if (split)
     fpp = 48;
   if (!port_set)
@@ -218,6 +224,8 @@ int main(int argc, char **argv) {
 #endif
   uint64_t max_late = 0, t0 = now_ns();
   long total_frames = (long)secs * RATE;
+  if (split) /* whole packets only, also at 44.1 kHz */
+    total_frames -= total_frames % fpp;
   long sent_frames = 0, late = 0, npkt = 0, skipped = 0;
   while (sent_frames < total_frames) {
     int n = fpp;

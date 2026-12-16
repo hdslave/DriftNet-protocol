@@ -20,6 +20,10 @@ pub const STEREO_BUS_CH: usize = BUS_CH + INPUT_CH;
 pub const STEREO: usize = 2 * CH + STEREO_BUS_CH;
 const PT_MONO: u8 = 96;
 const PT_STEREO: u8 = 97;
+// The stereo layout at the SP-16 engine's own rate: its samples, unconverted.
+// The RTP clock and the 48-frame packets count 44.1 kHz frames.
+const PT_NATIVE: u8 = 98;
+pub const NATIVE_RATE: u32 = 44100;
 const AUX_CH: usize = 8;
 pub type AuxFrames = [[f32; AUX_CH]; MS];
 // Auxiliary flows follow the two track flows: bus, stereo tracks 9-12, 13-16.
@@ -442,7 +446,7 @@ struct AuxPacket {
 struct Aux {
     // Accepted (channels, payload type) forms: the bus flow has six channels
     // with mono tracks and eight, with the dry input, in the stereo layout.
-    forms: [(usize, u8); 2],
+    forms: [(usize, u8); 3],
     width: usize,
     tag: u32,
     slots: Box<[Option<AuxPacket>]>,
@@ -452,7 +456,7 @@ struct Aux {
 }
 
 impl Aux {
-    fn new(forms: [(usize, u8); 2], tag: u32) -> Self {
+    fn new(forms: [(usize, u8); 3], tag: u32) -> Self {
         Self {
             forms,
             width: forms[0].0,
@@ -564,18 +568,19 @@ impl Timeline {
     pub fn from_args(args: &Args) -> Self {
         let mut timeline = Self::new(args.split);
         if args.buses || args.stereo {
-            let stereo = if args.stereo {
-                (STEREO_BUS_CH, PT_STEREO)
+            let mono = (BUS_CH, PT_MONO);
+            let forms = if args.stereo {
+                [mono, (STEREO_BUS_CH, PT_STEREO), (STEREO_BUS_CH, PT_NATIVE)]
             } else {
-                (BUS_CH, PT_MONO)
+                [mono; 3]
             };
-            timeline.aux[BUS] = Some(Aux::new([(BUS_CH, PT_MONO), stereo], AUX_TAGS[BUS]));
+            timeline.aux[BUS] = Some(Aux::new(forms, AUX_TAGS[BUS]));
         }
         timeline.accept_stereo = args.stereo;
         if args.stereo {
             for (aux, &tag) in timeline.aux.iter_mut().zip(&AUX_TAGS).skip(1) {
-                let form = (STEREO_CH, PT_STEREO);
-                *aux = Some(Aux::new([form, form], tag));
+                let forms = [(STEREO_CH, PT_STEREO), (STEREO_CH, PT_NATIVE)];
+                *aux = Some(Aux::new([forms[0], forms[1], forms[1]], tag));
             }
         }
         timeline
@@ -659,7 +664,16 @@ impl Timeline {
 
     // True when the current session sends tracks as left/right pairs.
     pub fn stereo_layout(&self) -> bool {
-        self.layout == Some(PT_STEREO)
+        matches!(self.layout, Some(PT_STEREO | PT_NATIVE))
+    }
+
+    // Frames per second of the current session.
+    pub fn rate(&self) -> u32 {
+        if self.layout == Some(PT_NATIVE) {
+            NATIVE_RATE
+        } else {
+            RATE
+        }
     }
 
     // Tracks 9-12 and 13-16 in the stereo layout. A mono session has none
@@ -681,6 +695,14 @@ impl Timeline {
         self.aux[1]
             .is_some()
             .then(|| sides.fold((0, 0), |(r, m), a| (r + a.received, m + a.missing)))
+    }
+
+    // As stereo_counters, but with twice the packets of the weaker flow. The
+    // count stands still as soon as either port is silent.
+    pub fn stereo_progress(&self) -> Option<(u64, u64)> {
+        let (_, missing) = self.stereo_counters()?;
+        let least = self.aux[1..].iter().flatten().map(|a| a.received).min();
+        Some((2 * least.unwrap_or(0), missing))
     }
 
     pub fn split(&self) -> bool {
@@ -767,7 +789,11 @@ impl Timeline {
         if let Some((received, missing)) = self.stereo_counters() {
             eprintln!(
                 "stereo: layout={} tracks_9_16_packets={received} missing_frames={missing}",
-                if self.stereo_layout() { "lr" } else { "mono" }
+                match self.layout {
+                    Some(PT_NATIVE) => "native",
+                    Some(PT_STEREO) => "lr",
+                    _ => "mono",
+                }
             );
         }
         eprintln!("rx: packets={:?} missing_flow_frames={} late={} invalid={} duplicates={} resets={} leading_partial={} interval_error_us p99={} p999={} max={}",
@@ -859,7 +885,8 @@ impl Timeline {
         let width = if self.split { 8 } else { CH };
         if b.len() <= 12
             || b[0] != 0x80
-            || (b[1] & 0x7f != PT_MONO && !(self.accept_stereo && b[1] & 0x7f == PT_STEREO))
+            || (b[1] & 0x7f != PT_MONO
+                && !(self.accept_stereo && matches!(b[1] & 0x7f, PT_STEREO | PT_NATIVE)))
             || (b.len() - 12) % (3 * width) != 0
             || (self.split && b.len() != PAIRED_PACKET_SIZE)
             || b.len() > 12 + 256 * CH * 3
@@ -911,6 +938,7 @@ impl Timeline {
         if self.cursor.is_none() {
             self.joined_mid_pair = self.split && f == 1 && b[1] & 128 == 0;
         }
+        let session_rate = self.rate();
         let cursor = self.cursor.get_or_insert(ts);
         let mut offset = ts.wrapping_sub(*cursor) as i32;
         if offset < 0 {
@@ -936,7 +964,8 @@ impl Timeline {
         if let Some((prev, stamp, t)) = source.last {
             if seq == prev.wrapping_add(1) {
                 let actual = d.arrival.saturating_duration_since(t).as_micros() as u64;
-                let expected = u64::from(ts.wrapping_sub(stamp)) * 1_000_000 / u64::from(RATE);
+                let expected =
+                    u64::from(ts.wrapping_sub(stamp)) * 1_000_000 / u64::from(session_rate);
                 self.jitter.add(actual.abs_diff(expected));
             }
         }
@@ -1022,6 +1051,11 @@ pub fn test_packet(q: &mut Timeline, flow: usize, n: u32) {
 #[cfg(test)]
 pub fn stereo_packet(q: &mut Timeline, flow: usize, n: u32) {
     test_packet_pt(q, flow, n, PT_STEREO);
+}
+
+#[cfg(test)]
+pub fn native_packet(q: &mut Timeline, flow: usize, n: u32) {
+    test_packet_pt(q, flow, n, PT_NATIVE);
 }
 
 #[cfg(test)]

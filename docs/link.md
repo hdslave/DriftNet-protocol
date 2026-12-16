@@ -23,8 +23,9 @@ identifiers below are 16 lowercase hex digits.
 | `SPANTE1 OFFER id key` | The unit reserves the peer for two seconds and sends its random challenge. |
 | `SPANTE1 BUSY id` | Another peer holds the reservation or stream. |
 | `SPANTE1 BUSES key` | The Mac requests the third flow before PLAY and on renewal. This optional message cannot start or renew a lease. |
-| `SPANTE1 STEREO key` | The Mac requests the stereo layout: true L/R tracks and the dry input. Same timing and limits as BUSES. |
-| `SPANTE1 PLAY key` | The Mac confirms, then renews once per second. The unit streams to the validated peer. |
+| `SPANTE1 STEREO key` | The Mac requests the stereo layout: true L/R tracks, and with BUSES the dry input on the bus flow. Same timing and limits as BUSES. |
+| `SPANTE1 NATIVE key` | The Mac accepts the stereo layout at the engine's own 44.1 kHz. Sent with STEREO, which an older sender goes by. |
+| `SPANTE1 PLAY key` | The Mac confirms, then renews about once per second. Each PLAY holds the stream for four seconds, so a late renewal does not interrupt it. The unit streams to the validated peer. |
 | `SPANTE1 STOP key` | The Mac releases the stream. Four seconds without renewal also release it. |
 
 The app passes `--source` to the receiver so only the selected address can
@@ -65,18 +66,25 @@ Uncompressed audio takes 18.432 Mbit/s for 16 channels or 25.344 Mbit/s for
 
 In the stereo layout every track arrives as its own left and right
 channels, taken after its insert, pan, fader and mute. Nothing is folded
-down or rebuilt. DriftOS converts each channel from its 44.1 kHz engine to
-the 48 kHz stream, and a capture holds exactly the 24-bit values it sent.
-Live playout adds one more conversion that follows the Mac's clock. The bus
-flow also carries the unit's dry input.
+down or rebuilt. The bus flow also carries the unit's dry input.
+
+The layout exists at two rates. At the **native** rate (payload type 98) the
+packets and the RTP clock count the engine's own 44.1 kHz samples, sent
+unchanged as 24-bit values as soon as each engine block is ready. The sender has
+no converter, no drift correction and no packet deadlines. The receiver's
+converter, which follows the Mac's clock anyway, also changes the rate, so the
+sound is converted once. At **48 kHz** (payload type 97) the sender converts
+first. DriftOS uses it for receivers that ask only for STEREO and with an external
+clock. In simulation the native rate takes about 1.8 ms off the delay
+from engine to device, with no more dropouts at the same reserve.
 
 | Inputs | UDP | Encoding | Payload | Channels in order |
 | --- | --- | --- | --- | --- |
-| 1–8 | 5004 | RTP PT 97, L24/48000/8 | 1152 bytes | tracks 1–4: L1 R1 L2 R2 L3 R3 L4 R4 |
-| 9–16 | 5006 | RTP PT 97, L24/48000/8 | 1152 bytes | tracks 5–8 |
-| 33–40 | 5008 | RTP PT 97, L24/48000/8 | 1152 bytes | master L/R, FX return L/R, phones L/R, input L/R |
-| 17–24 | 5010 | RTP PT 97, L24/48000/8 | 1152 bytes | tracks 9–12 |
-| 25–32 | 5012 | RTP PT 97, L24/48000/8 | 1152 bytes | tracks 13–16 |
+| 1–8 | 5004 | RTP PT 98, L24/44100/8 | 1152 bytes | tracks 1–4: L1 R1 L2 R2 L3 R3 L4 R4 |
+| 9–16 | 5006 | RTP PT 98, L24/44100/8 | 1152 bytes | tracks 5–8 |
+| 33–40 (optional) | 5008 | RTP PT 98, L24/44100/8 | 1152 bytes | master L/R, FX return L/R, phones L/R, input L/R |
+| 17–24 | 5010 | RTP PT 98, L24/44100/8 | 1152 bytes | tracks 9–12 |
+| 25–32 | 5012 | RTP PT 98, L24/44100/8 | 1152 bytes | tracks 13–16 |
 
 The dry input is the unit's INPUT L/R as the converter delivers it: before
 the sampler's limiter, monitoring, effects and mutes. Global mute silences
@@ -85,15 +93,32 @@ block with the input frames the converter delivered during the block before
 it, so in any packet the input is one engine block (about 1.45 ms at
 44.1 kHz) older than the tracks and buses.
 
-The payload type marks the layout. A session uses one layout on every
-flow and changes it only with a new SSRC, which restarts the receiver.
-A receiver without `--stereo` rejects PT 97 packets as invalid instead of
+At 48 kHz the table is the same with PT 97 and L24/48000/8.
+
+The payload type marks the layout and rate, and each value keeps its meaning:
+
+| PT | Layout | Requested with |
+| --- | --- | --- |
+| 96 | Mono at 48 kHz: tracks 1–8 on 5004 and 9–16 on 5006, plus the optional six-channel bus flow on 5008 | PLAY; BUSES adds 5008 |
+| 97 | Stereo at 48 kHz: the channels and ports in the table above, in that order | STEREO; BUSES adds 5008 |
+| 98 | Stereo at 44.1 kHz, the engine's own samples: the same channels, ports and packet size | NATIVE; BUSES adds 5008 |
+
+A different arrangement of channels, ports, rate or packet size never
+reuses these values. It gets a new payload type and its own request word, so in
+Auto a sender uses it only for a receiver that asked for it. A receiver
+rejects a payload type it does not know instead of guessing at its
+channels.
+
+A session uses one layout on every flow and changes it only with a new
+SSRC, which restarts the receiver.
+A receiver without `--stereo` rejects PT 97 and 98 packets as invalid instead of
 reading L/R pairs as mono tracks. Older senders use PT 96 on 5004 and 5006
 and a six-channel bus. A stereo receiver plays their tracks the same on
 both sides of each pair, leaves the input silent and waits for no other flow.
 
 DriftOS **Stereo Tracks → Auto** selects the stereo layout when the Mac sends
-`SPANTE1 STEREO key`. Manual routes require **On**. Relative to the lower
+`SPANTE1 STEREO key`, at the native rate if it also sends `SPANTE1 NATIVE key`.
+Manual routes require **On** and use the native rate. Relative to the lower
 track SSRC, the 5010 and 5012 SSRCs flip bit 29 and bits 31 and 29.
 Sequence numbers and timestamps match the other flows. The sender transmits
 the bus, then 5010 and 5012, then 5004 and 5006.
@@ -107,22 +132,27 @@ four tracks, as before.
 
 The CLI uses `--split --buses --stereo` for 40 channels: track *n* on
 channels 2*n*−1 and 2*n*, then master, FX return, headphones and the dry
-input on 33–40. With `--track` it monitors that track in stereo;
+input on 33–40. It follows either rate by the payload type. A capture keeps the
+stream's rate: import native captures as 44.1 kHz. With `--track` it monitors that track in stereo;
 `--preview --bus input` monitors the input. The preview mix sums the left
-and right channels separately. The test sender uses `-s -B -S`; `-K` drops
+and right channels separately. The test sender uses `-s -B -N` for the native
+rate or `-s -B -S` for 48 kHz; `-K` drops
 5010 and 5012 for nine seconds.
 
-The five flows carry 46.08 Mbit/s of audio, about 49 Mbit/s on the wire with
-RTP, UDP, IPv4 and Ethernet framing. This fits the SP-16's 100Base-TX link
-with room for Web Display and control traffic. Five packets leave the sender
-each millisecond and take about 0.49 ms to serialize at 100 Mbit/s.
+At the native rate the five flows carry 42.3 Mbit/s of audio, about 45 Mbit/s on
+the wire with RTP, UDP, IPv4 and Ethernet framing (46.08 and 49 at 48 kHz). This fits the SP-16's 100Base-TX link
+with room for Web Display and control traffic. A set of
+five packets takes about 0.49 ms to serialize at 100 Mbit/s.
 
 The receiver accepts this fixed profile with a shared RTP time base. It does not negotiate arbitrary stream configurations. Use only
 one sender per port set and destination. The original v0 test uses one port,
 a single 16-channel payload and variable frame counts.
 
 The DriftOS engine runs at 44.1 kHz. When streaming, it copies one 64-frame
-post-fader block per track to a bounded single-producer queue. A separate
+post-fader block per track to a bounded single-producer queue. For a native
+session a separate worker splits the blocks into 48-frame packets and sends them
+at once. Engine blocks longer than 64 frames have their packets spread over the
+block's length. The rest of this section describes the 48 kHz layouts, where the
 worker converts all active channels together to 48 kHz and sends the packets. In
 direct mode the worker paces against the unadjusted local oscillator
 (`CLOCK_MONOTONIC_RAW` when available, otherwise `CLOCK_MONOTONIC`).

@@ -79,7 +79,8 @@ the other pairs. Capture with `--buses` writes 22 interleaved channels.
 
 With **Utility → Audio → Network Audio → Stereo Tracks** on **Auto** (or **On**
 for manual routes), DriftOS sends every track as its own left and right
-channels, without folding them down, and adds the unit's dry input.
+channels, without folding them down, and adds the unit's dry input. It sends the
+engine's own 44.1 kHz samples and the receiver converts them to the device's rate.
 Add `--buses --stereo` to the receiver for 40 channels.
 
 | Inputs | Signal |
@@ -96,7 +97,7 @@ two mono track streams.
 A sender without the stereo layout still plays, with each track the same on
 both sides and the input silent. `--track 7` monitors track 7 in stereo and
 `--preview --bus input` the input. Permit UDP 5010 and 5012 as well. All five
-flows need about 49 Mbit/s on the wire, which the SP-16's 100 Mbit/s link
+flows need about 45 Mbit/s on the wire, which the SP-16's 100 Mbit/s link
 carries. See [stereo tracks](docs/link.md#stereo-tracks).
 
 ## Routing
@@ -122,6 +123,7 @@ the average of the tracks. Extra outputs are silent.
   install a virtual audio driver.
 - Capture the network samples before resampling with the following command.
   Import as 48 kHz, 16 interleaved channels, signed 32-bit little endian.
+  With `--stereo` there are 40 channels, at 44.1 kHz from a native sender.
   The top 24 bits contain the received samples. The output file is replaced.
 
   ```sh

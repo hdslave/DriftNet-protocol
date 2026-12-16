@@ -296,7 +296,10 @@ struct Worker<const N: usize = CH> {
     ring: Producer<(usize, [f32; N])>,
     stats: Arc<Stats>,
     timeline: net::Timeline,
-    asrc: SincFixedIn<f32>,
+    // One converter per stream rate, built up front: a session can start at
+    // either without allocating on the network worker.
+    asrc: [SincFixedIn<f32>; 2],
+    native: bool,
     input: [[f32; MS]; N],
     output: Vec<Vec<f32>>,
     prime: usize,
@@ -304,6 +307,7 @@ struct Worker<const N: usize = CH> {
     rate: u32,
     device_ms: usize,
     reserve_ms: usize,
+    budget_ms: usize,
     budget: usize,
     missing_run: [u8; 2],
     observed_under: usize,
@@ -323,15 +327,22 @@ struct Worker<const N: usize = CH> {
 impl<const N: usize> Worker<N> {
     fn new(args: &Args, rate: u32) -> io::Result<(Self, Output<N>)> {
         let base = rate as f64 / RATE as f64;
-        let params = SincInterpolationParameters {
-            sinc_len: 64,
-            f_cutoff: 0.94,
-            oversampling_factor: 256,
-            interpolation: SincInterpolationType::Linear,
-            window: WindowFunction::BlackmanHarris2,
+        // 44.1 kHz input is flat to 19 kHz at the higher cutoff. The images
+        // it lets through come from content above 19 kHz and land higher.
+        let converter = |input: u32, f_cutoff: f32| {
+            let params = SincInterpolationParameters {
+                sinc_len: 64,
+                f_cutoff,
+                oversampling_factor: 256,
+                interpolation: SincInterpolationType::Linear,
+                window: WindowFunction::BlackmanHarris2,
+            };
+            SincFixedIn::new(f64::from(rate) / f64::from(input), 1.01, params, MS, N)
+                .map_err(io::Error::other)
         };
-        let asrc = SincFixedIn::new(base, 1.01, params, MS, N).map_err(io::Error::other)?;
-        let output = asrc.output_buffer_allocate(true);
+        let asrc = [converter(RATE, 0.94)?, converter(net::NATIVE_RATE, 0.98)?];
+        // The native converter makes the most frames per packet.
+        let output = asrc[1].output_buffer_allocate(true);
         // The ring and callback count device frames. The reorder window
         // always counts 48 kHz network frames, even on a 44.1 kHz device.
         let device_ms = (rate / 1000) as usize;
@@ -391,6 +402,7 @@ impl<const N: usize> Worker<N> {
                 stats,
                 timeline: net::Timeline::from_args(args),
                 asrc,
+                native: false,
                 input: [[0.0; MS]; N],
                 output,
                 prime,
@@ -398,6 +410,7 @@ impl<const N: usize> Worker<N> {
                 rate,
                 device_ms,
                 reserve_ms: args.latency_ms as usize,
+                budget_ms: args.latency_ms as usize,
                 budget: args.latency_ms as usize * MS,
                 missing_run: [0; 2],
                 observed_under: 0,
@@ -426,8 +439,28 @@ impl<const N: usize> Worker<N> {
         self.reset_filter();
     }
 
+    // How long to wait for a late packet, in whole packets that fit the
+    // reserve. A wait longer than the queued audio would empty the device.
+    fn window(&self, ms: usize) -> usize {
+        (ms * self.timeline.rate() as usize / 1000 / MS).max(2) * MS
+    }
+
+    // Count in the session's own frames. Its rate is known from the first
+    // packet, and changes only with a restart.
+    fn follow_rate(&mut self) {
+        let native = self.timeline.rate() == net::NATIVE_RATE;
+        if native != self.native {
+            self.native = native;
+            self.base = f64::from(self.rate) / f64::from(self.timeline.rate());
+            self.budget = self.window(self.budget_ms);
+            self.reset_filter();
+        }
+    }
+
     fn reset_filter(&mut self) {
-        self.asrc.reset();
+        for asrc in &mut self.asrc {
+            asrc.reset();
+        }
         self.missing_run = [0; 2];
         self.over_target_ms = 0;
         self.smoothed = [0.0; 2];
@@ -478,8 +511,11 @@ impl<const N: usize> Worker<N> {
         }
         // Settle before reacting to another fault. Keep the new target
         // for the session so audio never has to skip ahead to shrink it.
+        // Running dry silences every channel, and often happens again: take a
+        // bigger step than for a late packet.
         adaptive.next_increase_us = now_us + 1_000_000;
-        self.reserve_ms += 1;
+        let step = if resumed && !ended { 2 } else { 1 };
+        self.reserve_ms = (self.reserve_ms + step).min(adaptive.max_ms);
         self.prime = (self.reserve_ms * self.rate as usize).div_ceil(1000);
         self.stats.prime.store(self.prime, Ordering::Relaxed);
     }
@@ -490,6 +526,9 @@ impl<const N: usize> Worker<N> {
         mut retry: impl FnMut(&mut net::Timeline, u64) -> io::Result<()>,
     ) -> io::Result<()> {
         self.adjust_reserve(now_us);
+        if self.timeline.depth() > 0 {
+            self.follow_rate();
+        }
         let mut retried = false;
         let mut drained = false;
         while self.timeline.depth() >= MS {
@@ -519,7 +558,7 @@ impl<const N: usize> Worker<N> {
                     let current =
                         self.stats.drained_generation.load(Ordering::Acquire) == self.generation;
                     let covered = if current && fill >= quantum {
-                        (quantum as f64 * 1e6 / (self.base * f64::from(RATE))) as u64
+                        (quantum as f64 * 1e6 / f64::from(self.rate)) as u64
                     } else {
                         0
                     };
@@ -638,7 +677,8 @@ impl<const N: usize> Worker<N> {
             // Fill is sampled before the push, not at the callback. Between
             // pushes the device sees half a packet more on average. Center
             // the queue left after a callback on the requested latency.
-            let target = self.prime + quantum.saturating_sub(self.device_ms / 2);
+            let packet = (MS as f64 * self.base) as usize;
+            let target = self.prime + quantum.saturating_sub(packet / 2);
             // A delayed callback can drain several periods on waking.
             // Count sustained backlog only while the device is servicing
             // audio. Allow one packet of scheduling jitter. A full ring
@@ -685,10 +725,11 @@ impl<const N: usize> Worker<N> {
                     .adaptive
                     .as_ref()
                     .is_some_and(|a| now_us >= a.next_increase_us + 4_000_000);
-                if self.budget < self.reserve_ms * MS
+                if self.budget_ms < self.reserve_ms
                     && (settled || error > filled && filtered > filled)
                 {
-                    self.budget = self.reserve_ms * MS;
+                    self.budget_ms = self.reserve_ms;
+                    self.budget = self.window(self.budget_ms);
                 }
                 // Normal drift stays within 1000 ppm. The 100 ms
                 // filters smooth what is left of scheduling jitter. A sustained
@@ -706,11 +747,10 @@ impl<const N: usize> Worker<N> {
                 }
             }
             let before = std::mem::replace(&mut self.applied, self.correction);
-            self.asrc
-                .set_resample_ratio_relative(1.0 + self.correction, true)
+            let asrc = &mut self.asrc[usize::from(self.native)];
+            asrc.set_resample_ratio_relative(1.0 + self.correction, true)
                 .map_err(io::Error::other)?;
-            let (_, n) = self
-                .asrc
+            let (_, n) = asrc
                 .process_into_buffer(&self.input, &mut self.output, None)
                 .map_err(io::Error::other)?;
             // The ratio ramps from the previous correction to this one.
@@ -758,7 +798,7 @@ impl<const N: usize> Worker<N> {
             .push(Snapshot {
                 counters,
                 buses: self.timeline.bus_counters(),
-                sides: self.timeline.stereo_counters(),
+                sides: self.timeline.stereo_progress(),
                 reserve_ms: self.adaptive.as_ref().map(|_| self.reserve_ms),
                 peaks: self.peaks,
             })
@@ -1010,9 +1050,13 @@ mod tests {
     // Stereo tracks 9-16, four per flow as L/R pairs. Output channel c of the
     // stereo layout reads (c + 1) / 128.
     fn upper_tick(q: &mut net::Timeline, half: usize, n: u32, ssrc: u32) {
+        upper_tick_pt(q, half, n, ssrc, 97);
+    }
+
+    fn upper_tick_pt(q: &mut net::Timeline, half: usize, n: u32, ssrc: u32, pt: u8) {
         let mut bytes = [0u8; 12 + MS * STEREO_CH * 3];
         bytes[0] = 0x80;
-        bytes[1] = 97;
+        bytes[1] = pt;
         bytes[2..4].copy_from_slice(&(n as u16).to_be_bytes());
         bytes[4..8].copy_from_slice(&n.wrapping_mul(MS as u32).to_be_bytes());
         bytes[8..12].copy_from_slice(&ssrc.to_be_bytes());
@@ -1027,9 +1071,13 @@ mod tests {
     // The stereo-layout bus flow: six bus channels and the dry input,
     // reading (17 + k) / 128 on channel k.
     fn stereo_bus_tick(q: &mut net::Timeline, n: u32) {
+        stereo_bus_tick_pt(q, n, 97);
+    }
+
+    fn stereo_bus_tick_pt(q: &mut net::Timeline, n: u32, pt: u8) {
         let mut bytes = [0u8; 12 + MS * net::STEREO_BUS_CH * 3];
         bytes[0] = 0x80;
-        bytes[1] = 97;
+        bytes[1] = pt;
         bytes[2..4].copy_from_slice(&(n as u16).to_be_bytes());
         bytes[4..8].copy_from_slice(&n.wrapping_mul(MS as u32).to_be_bytes());
         bytes[8..12].copy_from_slice(&0x40000001u32.to_be_bytes());
@@ -1386,7 +1434,14 @@ mod tests {
         let mut rising = [0usize; N];
         let mut last = [0f32; N];
         let mut counted = 0usize;
+        // The host expects five seconds at 48 kHz. Native packets hold more
+        // output frames, so fewer of them fill it.
+        let (mut ticks, mut blocks, mut frames) = (0u32, 0, 0u64);
         for n in 0..5000u32 {
+            if blocks == 3750 {
+                break;
+            }
+            ticks += 1;
             let base = n as usize * stride;
             if let Some(packets) = input {
                 if extended {
@@ -1419,11 +1474,14 @@ mod tests {
                 }
                 w.pump().unwrap();
             }
-            queued += MS;
+            let due = u64::from(ticks) * MS as u64 * 48_000 / u64::from(w.timeline.rate());
+            queued += (due - frames) as usize;
+            frames = due;
             if queued < 64 {
                 continue;
             }
             queued -= 64;
+            blocks += 1;
             out.drain(&mut data, N);
             if n > 100 {
                 for frame in data.chunks_exact(N) {
@@ -1446,10 +1504,13 @@ mod tests {
         }
         // An older two-port fixture may finish while a third flow was absent.
         if extended {
-            assert_eq!(w.timeline.bus_counters(), Some((5000, 0)));
+            assert_eq!(w.timeline.bus_counters(), Some((u64::from(ticks), 0)));
         }
         if N == STEREO {
-            assert_eq!(w.timeline.stereo_counters(), Some((10000, 0)));
+            assert_eq!(
+                w.timeline.stereo_counters(),
+                Some((2 * u64::from(ticks), 0))
+            );
         }
         assert!(host.wait().unwrap().success());
         assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
@@ -1457,7 +1518,7 @@ mod tests {
             w.overflow + w.timeline.missing + w.timeline.late + w.timeline.restarts,
             0
         );
-        assert_eq!(w.timeline.packets, [5000, 5000]);
+        assert_eq!(w.timeline.packets, [u64::from(ticks); 2]);
         if input.is_some() {
             for (c, n) in rising[..if extended { N } else { CH }].iter().enumerate() {
                 let hz = *n as f64 * f64::from(RATE) / counted as f64;
@@ -2299,7 +2360,7 @@ mod tests {
                 );
                 let ((under, late, missing, overflow, bad), reserve) =
                     jitter_trial::<CH>("4", quantum, stagger, 250, true, Some("8"));
-                assert_eq!(reserve, 6, "{quantum} frames, {stagger} us stagger");
+                assert!((6..=7).contains(&reserve), "{quantum} {stagger}: {reserve}");
                 assert!(under <= 2 && late <= 1 && missing <= MS as u64 && bad <= 6);
                 assert_eq!(overflow, 0);
             }
@@ -2621,6 +2682,239 @@ mod tests {
             c * 64 * 1_000_000_000 / (48 * 1_000_500)
         });
         assert_eq!((w.reserve_ms, w.budget), (6, 6 * MS));
+    }
+
+    // Packets of 48 engine frames on simulated clocks. `delay` is in
+    // microseconds, None for a lost packet. Returns the last block played.
+    fn native_play(
+        w: &mut Worker<STEREO>,
+        out: &mut Output<STEREO>,
+        seconds: u32,
+        quantum: usize,
+        delay: impl Fn(usize, u32) -> Option<u64>,
+        mut check: impl FnMut(u32, &[f32]),
+    ) {
+        let at = |n: u32| u64::from(n) * 48 * 1_000_000 / 44_100;
+        let mut events = Vec::new();
+        for n in 0..seconds * 44_100 / 48 {
+            for flow in [2, 3, 4, 0, 1] {
+                if let Some(late) = delay(flow, n) {
+                    events.push((at(n) + late, flow, n));
+                }
+            }
+        }
+        events.sort_by_key(|e| e.0);
+        let mut events = events.into_iter().peekable();
+        let mut buf = vec![0.0; quantum * STEREO];
+        for callback in 0..u64::from(seconds) * 48_000 / quantum as u64 {
+            let now = callback * quantum as u64 * 1000 / 48;
+            while let Some((t, flow, n)) = events.next_if(|e| e.0 <= now) {
+                let q = &mut w.timeline;
+                match flow {
+                    2 => stereo_bus_tick_pt(q, n, 98),
+                    3 | 4 => upper_tick_pt(q, flow - 3, n, UPPER_SSRC[flow - 3], 98),
+                    _ => net::native_packet(q, flow, n),
+                }
+                w.pump_with(t, |_, _| Ok(())).unwrap();
+            }
+            w.pump_with(now, |_, _| Ok(())).unwrap();
+            out.drain_at(&mut buf, STEREO, now);
+            check((now / 1000) as u32, &buf);
+        }
+    }
+
+    #[test]
+    fn native_rate_plays_every_channel_at_its_own_level_without_drift() {
+        for quantum in [64, 128, 512] {
+            let (mut w, mut out) = stereo_worker(&["--max-latency-ms", "8"]);
+            native_play(
+                &mut w,
+                &mut out,
+                6,
+                quantum,
+                |_, _| Some(0),
+                |ms, block| {
+                    if ms > 60 {
+                        for frame in block.chunks_exact(STEREO) {
+                            for (c, &x) in frame.iter().enumerate() {
+                                let want = expected::<STEREO>(c);
+                                assert!((x - want).abs() < 0.0001, "{ms} ms, channel {c}: {x}");
+                            }
+                        }
+                    }
+                },
+            );
+            assert_eq!(w.timeline.rate(), 44_100);
+            assert_eq!((w.catchup_ms, w.overflow, w.reserve_ms), (0, 0, 4));
+            // The device runs at 48 kHz: only the rate ratio, no correction.
+            assert!(w.correction.abs() < 20e-6, "{quantum}: {}", w.correction);
+            assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn native_rate_survives_a_loss_on_any_flow_with_one_gap() {
+        for quantum in [64, 128, 256] {
+            for lost in 0..5 {
+                for ms in ["3", "4", "5"] {
+                    let mut argv = vec!["spante-rx", "--null", "--split", "--buses", "--stereo"];
+                    argv.extend(["--latency-ms", ms]);
+                    let (mut w, mut out) =
+                        Worker::<STEREO>::new(&Args::parse_from(argv), RATE).unwrap();
+                    native_play(
+                        &mut w,
+                        &mut out,
+                        4,
+                        quantum,
+                        |flow, n| {
+                            let gone = flow == lost && n >= 1000 && n % 500 == 0;
+                            (!gone).then_some(u64::from(n) * 43 % 150)
+                        },
+                        |_, _| (),
+                    );
+                    let context = format!("{quantum} frames, flow {lost}, {ms} ms");
+                    assert_eq!(w.stats.under.load(Ordering::Relaxed), 0, "{context}");
+                    assert_eq!((w.timeline.late, w.overflow), (0, 0), "{context}");
+                    let gaps = w.timeline.missing
+                        + w.timeline.bus_counters().unwrap().1
+                        + w.timeline.stereo_counters().unwrap().1;
+                    assert_eq!(gaps, 6 * MS as u64, "{context}");
+                }
+            }
+        }
+    }
+
+    // The sender passes 48-frame packets on as 64-frame engine blocks appear:
+    // one, one, then two at a time. That pattern, the device buffer and the
+    // two clocks must not reach the pitch.
+    #[test]
+    fn native_rate_adds_no_audible_modulation() {
+        const TONE: f64 = 2.0 * std::f64::consts::PI * 10_000.0;
+        for quantum in [64usize, 512] {
+            for ppm in [0.0, 30.0, -150.0] {
+                let (mut w, mut out) = stereo_worker(&[]);
+                let engine = 44_100.0 * (1.0 + ppm * 1e-6);
+                let mut buf = vec![0.0; quantum * STEREO];
+                let mut played = Vec::new();
+                let (mut n, mut seed) = (0u32, 1u64);
+                let mut jitter = 0.0;
+                for callback in 0..25 * 48_000 / quantum {
+                    let now = (callback * quantum) as f64 / 48_000.0;
+                    loop {
+                        let blocks = ((n + 1) * 48).div_ceil(64);
+                        let due = f64::from(blocks * 64) / engine + jitter;
+                        if due > now {
+                            break;
+                        }
+                        let mut bytes = [0u8; 12 + MS * 8 * 3];
+                        bytes[..2].copy_from_slice(&[0x80, 98]);
+                        bytes[2..4].copy_from_slice(&(n as u16).to_be_bytes());
+                        bytes[4..8].copy_from_slice(&(n * MS as u32).to_be_bytes());
+                        for (i, sample) in bytes[12..].chunks_exact_mut(3).enumerate() {
+                            let at = f64::from(n) * MS as f64 + (i / 8) as f64;
+                            let v = (TONE * at / engine).sin() * 0.9 * 8_388_607.0;
+                            sample.copy_from_slice(&(v.round() as i32).to_be_bytes()[1..]);
+                        }
+                        for (flow, tag) in [(2, 0x40), (3, 0x20), (4, 0xa0), (0, 0), (1, 0x80)] {
+                            bytes[8] = tag;
+                            bytes[11] = 1;
+                            net::inject(&mut w.timeline, flow, &bytes);
+                        }
+                        w.pump_with((due * 1e6) as u64, |_, _| Ok(())).unwrap();
+                        n += 1;
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        jitter = ((seed >> 33) % 100) as f64 * 1e-6;
+                    }
+                    out.drain_at(&mut buf, STEREO, (now * 1e6) as u64);
+                    played.extend(buf.chunks_exact(STEREO).map(|frame| frame[0]));
+                }
+                for second in 18..25 {
+                    let part = &played[second * 48_000 - 24_000..][..4800];
+                    let db = distortion(part, TONE / 48_000.0);
+                    let context = format!("{quantum} frames, {ppm} ppm: {db:.1} dB");
+                    eprintln!("native {context}");
+                    assert!(db < -65.0, "{context}");
+                }
+                assert_eq!(w.stats.under.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn one_silent_stereo_port_stops_the_progress_the_app_watches() {
+        for lost in [None, Some(3), Some(4)] {
+            let (mut w, mut out) = stereo_worker(&[]);
+            native_play(
+                &mut w,
+                &mut out,
+                2,
+                128,
+                |flow, n| (Some(flow) != lost || n < 400).then_some(0),
+                |_, _| (),
+            );
+            let (progress, gaps) = w.timeline.stereo_progress().unwrap();
+            let (received, _) = w.timeline.stereo_counters().unwrap();
+            if lost.is_some() {
+                assert_eq!(progress, 800);
+                assert!(received > 2000 && gaps > 0);
+            } else {
+                assert_eq!((progress, gaps), (received, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_receiver_follows_the_stream_rate_across_sessions() {
+        let (mut w, mut out) = stereo_worker(&[]);
+        let mut buf = vec![0.0; 48 * STEREO];
+        let mut now = 0u64;
+        for (session, pt) in [98u8, 97, 96, 98, 96, 97].into_iter().enumerate() {
+            let rate = if pt == 98 { 44_100 } else { 48_000 };
+            let tag = (session as u32 + 1) << 8;
+            let first = now;
+            for n in 0..800u32 {
+                let old = w.timeline.restarts;
+                let due = first + u64::from(n) * 48 * 1_000_000 / rate;
+                while now < due {
+                    out.drain_at(&mut buf, STEREO, now);
+                    now += 1000;
+                }
+                let width = |flow: usize| if flow == 2 && pt == 96 { 6 } else { 8 };
+                let flows: &[usize] = if pt == 96 {
+                    &[2, 0, 1]
+                } else {
+                    &[2, 3, 4, 0, 1]
+                };
+                for &flow in flows {
+                    let mut bytes = vec![0u8; 12 + 48 * width(flow) * 3];
+                    bytes[0] = 0x80;
+                    bytes[1] = pt | if n == 0 { 0x80 } else { 0 };
+                    bytes[2..4].copy_from_slice(&(n as u16).to_be_bytes());
+                    bytes[4..8].copy_from_slice(&(n * 48).to_be_bytes());
+                    let flip = [0, 0x8000_0000, 0x4000_0000, 0x2000_0000, 0xa000_0000u32][flow];
+                    bytes[8..12].copy_from_slice(&((tag | 1) ^ flip).to_be_bytes());
+                    for sample in bytes[12..].chunks_exact_mut(3) {
+                        sample[0] = session as u8 + 1;
+                    }
+                    net::inject(&mut w.timeline, flow, &bytes);
+                }
+                if w.timeline.restarts != old {
+                    w.reset();
+                }
+                w.pump_with(due, |_, _| Ok(())).unwrap();
+            }
+            assert_eq!(u64::from(w.timeline.rate()), rate, "session {session}");
+            let level = (session + 1) as f32 / 128.0;
+            for (c, &x) in buf[..STEREO].iter().enumerate() {
+                let want = if pt == 96 && c >= 38 { 0.0 } else { level };
+                assert!(
+                    (x - want).abs() < 0.0001,
+                    "session {session}, channel {c}: {x}"
+                );
+            }
+            assert!(w.catchup_ms < 100, "session {session}: {}", w.catchup_ms);
+        }
+        assert_eq!(w.overflow, 0);
     }
 
     #[test]

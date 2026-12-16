@@ -16,8 +16,10 @@ mode.add_argument("--file", action="store_true", help="bit-exact capture instead
 mode.add_argument("--coreaudio", action="store_true", help="run the real device callback with silent output")
 parser.add_argument("--v0", action="store_true")
 parser.add_argument("--buses", action="store_true", help="add the six-channel bus flow (22 channels)")
+parser.add_argument("--native", action="store_true", help="as --stereo, at the SP-16's own 44.1 kHz")
 parser.add_argument("--stereo", action="store_true", help="16 true stereo tracks, buses and the dry input (40 channels)")
 args = parser.parse_args()
+args.stereo |= args.native
 base = root / "proof/out"
 base.mkdir(exist_ok=True)
 fail = False
@@ -40,7 +42,7 @@ for ms in args.latencies:
         tx += ["-B"]
     if args.stereo:
         cmd += ["--stereo"]
-        tx += ["-S"]
+        tx += ["-N" if args.native else "-S"]
     if args.file:
         cmd += ["-o", capture]
         tx += ["-r", ref]

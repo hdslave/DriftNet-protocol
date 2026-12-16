@@ -27,7 +27,7 @@ def check(log, status, seconds, device_frames=None, stereo=False):
         return "short stream"
     if stereo:
         flows = re.findall(r"stereo: layout=(\w+) tracks_9_16_packets=\d+ missing_frames=(\d+)", log)
-        if not flows or flows[-1][0] != "lr":
+        if not flows or flows[-1][0] not in ("lr", "native"):
             return "sender used the mono track layout (STEREO TRACKS off?)"
         if int(flows[-1][1]):
             return "tracks 9-16 lost packets"
