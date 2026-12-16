@@ -1,7 +1,7 @@
 # Measuring the SPante link
 
 [DriftOS](https://github.com/hdslave/DriftOS) sends SPante audio from the SP-16.
-[DriftNet](https://github.com/hdslave/DriftNet) receives the two streams on
+[DriftNet](https://github.com/hdslave/DriftNet) receives the streams on
 the Mac and routes the tracks to the DriftNet SP-16 device.
 
 ## Automatic selection
@@ -172,7 +172,7 @@ those frames if a later packet restarts the stream. Capture reports a
 failure if packets were late, a gap needed silence or the stream reset.
 The partial file is retained.
 A missing bus packet can use the existing reorder window. Only the six
-bus channels are zero-filled if it misses playback. After three consecutive
+(eight with `--stereo`) bus channels are zero-filled if it misses playback. After three consecutive
 misses, complete track pairs proceed immediately until a matching bus
 packet returns. M4 snapshots with `--stereo` add 40 peaks and, after the
 bus counters, packets and missing frames on 5010 and 5012.
@@ -180,13 +180,13 @@ M3 meter snapshots include 22 peaks, the adaptive reserve
 (0 for fixed), accepted bus packets and bus gap frames. The original
 16-channel M1/M2 reports are unchanged.
 
-A missing half becomes silence on only those eight tracks when its reorder
-window expires. After three consecutive losses on the same port, the receiver
+A missing half becomes silence on only its own tracks (eight in the mono
+layout, four in the stereo layout) when its reorder window expires. After three consecutive losses on the same port, the receiver
 keeps one packet for the staggered return. A complete pair restores normal
 reordering. If the returning port is behind, a valid packet that missed
 the shortened window but falls within the configured reserve also reopens
 the normal window for subsequent packets. The expired packet is discarded.
-This lets either group recover while the other eight keep playing.
+This lets either group recover while the other tracks keep playing.
 If both flows disappear and the device runs out of samples, live playout
 counts the missing pairs without queuing the same silence a second time.
 It retains a surviving half and clears the rate converter's history at
@@ -278,6 +278,9 @@ select a specific output. Check the sender's shutdown report separately.
   exceeds 1.5 ms, the receiver can lower the conversion ratio by up to
   0.98% or raise it by up to 1% to protect continuity. This can affect pitch.
   `peak_ppm` is the maximum absolute correction in parts per million.
+  The correction measures all audio between the network and the device,
+  including the part of the current device period still to be played, so
+  the size of the device buffer does not modulate the pitch.
   `catchup_ms` counts input milliseconds outside the normal range in either
   direction.
   If this keeps climbing, check both clocks before relying on the link.

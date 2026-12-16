@@ -23,6 +23,8 @@ struct Stats {
     generation: AtomicUsize,
     drained_generation: AtomicUsize,
     next_callback_us: AtomicU64,
+    // f64 bits: when the device will have played all it took, in microseconds.
+    played_until_us: AtomicU64,
     stream_error: AtomicBool,
 }
 
@@ -40,6 +42,9 @@ struct Output<const N: usize = CH> {
     ring: Consumer<(usize, [f32; N])>,
     stats: Arc<Stats>,
     generation: usize,
+    callbacks: u32,
+    played_until: f64,
+    shifted: i32,
     playing: bool,
     track: Option<usize>,
     preview: bool,
@@ -72,6 +77,37 @@ impl<const N: usize> Output<N> {
         self.drain_at(dst, channels, self.start.elapsed().as_micros() as u64);
     }
 
+    // Predict when the device has played everything it took so far. Each
+    // callback moves the time on by exactly one period. Its wake-up can be
+    // late or come in a pair, so it only nudges the prediction.
+    fn follow_device(&mut self, now_us: u64, frames: usize) {
+        let period = frames as f64 * 1e6 / f64::from(self.rate);
+        let end = now_us as f64 + period;
+        let predicted = self.played_until + period;
+        let ahead = end - predicted;
+        // Uneven delivery misses in both directions. A device that skipped
+        // a period stays off by the same amount, so start over from there.
+        self.shifted = if ahead.abs() < 0.25 * period {
+            0
+        } else if ahead > 0.0 {
+            self.shifted.max(0) + 1
+        } else {
+            self.shifted.min(0) - 1
+        };
+        if self.callbacks == 0 || self.shifted.abs() >= 8 || ahead.abs() > 4.0 * period + 100_000.0
+        {
+            self.callbacks = 1;
+            self.shifted = 0;
+            self.played_until = end;
+        } else {
+            self.callbacks = (self.callbacks + 1).min(64);
+            self.played_until = predicted + ahead / f64::from(self.callbacks);
+        }
+        self.stats
+            .played_until_us
+            .store(self.played_until.to_bits(), Ordering::Relaxed);
+    }
+
     fn drain_at(&mut self, dst: &mut [f32], channels: usize, now_us: u64) {
         let frames = dst.len() / channels;
         self.stats.next_callback_us.store(
@@ -79,6 +115,7 @@ impl<const N: usize> Output<N> {
             Ordering::Relaxed,
         );
         self.stats.quantum.store(frames, Ordering::Relaxed);
+        self.follow_device(now_us, frames);
         // Snapshot availability before the generation. The producer publishes
         // each complete conversion in a single commit, after its generation.
         // A concurrent reset must not consume a sample from a later stream.
@@ -161,6 +198,8 @@ impl<const N: usize> Output<N> {
         // generation load. If another reset races this one, retry next
         // callback in silence. Never spin or consume a newer generation.
         self.playing = false;
+        // The queue starts over, so read the device's timeline afresh too.
+        self.callbacks = 0;
         let available = self.ring.slots();
         if self.stats.generation.load(Ordering::Acquire) != generation {
             return 0;
@@ -246,6 +285,9 @@ struct AdaptiveReserve {
     max_ms: usize,
     late: u64,
     under: usize,
+    // An underrun not yet known to be an interruption: when it was seen and
+    // the packets and restarts until then.
+    unexplained: Option<(u64, u64, u64)>,
     next_increase_us: u64,
 }
 
@@ -261,13 +303,16 @@ struct Worker<const N: usize = CH> {
     adaptive: Option<AdaptiveReserve>,
     rate: u32,
     device_ms: usize,
+    reserve_ms: usize,
     budget: usize,
     missing_run: [u8; 2],
     observed_under: usize,
     over_target_ms: u8,
     base: f64,
     correction: f64,
-    filtered: f64,
+    applied: f64,
+    smoothed: [f64; 2],
+    fraction: f64,
     overflow: u64,
     catchup_ms: u64,
     peak_correction: f64,
@@ -281,7 +326,7 @@ impl<const N: usize> Worker<N> {
         let params = SincInterpolationParameters {
             sinc_len: 64,
             f_cutoff: 0.94,
-            oversampling_factor: 128,
+            oversampling_factor: 256,
             interpolation: SincInterpolationType::Linear,
             window: WindowFunction::BlackmanHarris2,
         };
@@ -303,6 +348,7 @@ impl<const N: usize> Worker<N> {
             max_ms: max_ms as usize,
             late: 0,
             under: 0,
+            unexplained: None,
             next_increase_us: 0,
         });
         // Fit the largest requested reserve and two maximum device periods.
@@ -321,6 +367,9 @@ impl<const N: usize> Worker<N> {
             ring: rx,
             stats: stats.clone(),
             generation: 0,
+            callbacks: 0,
+            played_until: 0.0,
+            shifted: 0,
             playing: false,
             track: args.track.map(|n| n as usize - 1),
             preview: args.preview,
@@ -348,13 +397,16 @@ impl<const N: usize> Worker<N> {
                 adaptive,
                 rate,
                 device_ms,
+                reserve_ms: args.latency_ms as usize,
                 budget: args.latency_ms as usize * MS,
                 missing_run: [0; 2],
                 observed_under: 0,
                 over_target_ms: 0,
                 base,
                 correction: 0.0,
-                filtered: 0.0,
+                applied: 0.0,
+                smoothed: [0.0; 2],
+                fraction: 0.0,
                 overflow: 0,
                 catchup_ms: 0,
                 peak_correction: 0.0,
@@ -378,25 +430,47 @@ impl<const N: usize> Worker<N> {
         self.asrc.reset();
         self.missing_run = [0; 2];
         self.over_target_ms = 0;
-        self.filtered = 0.0;
+        self.smoothed = [0.0; 2];
+        self.fraction = 0.0;
         self.correction = 0.0;
+        self.applied = 0.0;
     }
 
     #[cfg(test)]
     fn pump(&mut self) -> io::Result<()> {
-        self.pump_with(0, |_, _| Ok(()))
+        // Halfway through a device period, the average of its phases.
+        let until = f64::from_bits(self.stats.played_until_us.load(Ordering::Relaxed));
+        let quantum = self.stats.quantum.load(Ordering::Relaxed) as f64;
+        let half = quantum * 5e5 / f64::from(self.rate);
+        self.pump_with((until - half).max(0.0) as u64, |_, _| Ok(()))
     }
 
     fn adjust_reserve(&mut self, now_us: u64) {
         let Some(adaptive) = &mut self.adaptive else {
             return;
         };
-        let ms = self.budget / MS;
-        if ms >= adaptive.max_ms {
+        if self.reserve_ms >= adaptive.max_ms {
             return;
         }
         let under = self.stats.under.load(Ordering::Acquire);
-        let interrupted = adaptive.late != self.timeline.late || adaptive.under != under;
+        let packets = self.timeline.packets.iter().sum::<u64>();
+        let restarts = self.timeline.restarts;
+        if adaptive.under != under {
+            adaptive.unexplained = Some((now_us, packets, restarts));
+        }
+        // The queue also runs dry when the sender stops. Only an underrun
+        // that the same stream plays on from is an interruption that a
+        // longer reserve could have covered.
+        let resumed = adaptive
+            .unexplained
+            .is_some_and(|(_, seen, session)| session == restarts && packets >= seen + 4);
+        let ended = adaptive
+            .unexplained
+            .is_some_and(|(since, _, session)| session != restarts || now_us > since + 250_000);
+        if resumed || ended {
+            adaptive.unexplained = None;
+        }
+        let interrupted = adaptive.late != self.timeline.late || (resumed && !ended);
         adaptive.late = self.timeline.late;
         adaptive.under = under;
         if !interrupted || now_us < adaptive.next_increase_us {
@@ -405,8 +479,8 @@ impl<const N: usize> Worker<N> {
         // Settle before reacting to another fault. Keep the new target
         // for the session so audio never has to skip ahead to shrink it.
         adaptive.next_increase_us = now_us + 1_000_000;
-        self.budget += MS;
-        self.prime = ((ms + 1) * self.rate as usize).div_ceil(1000);
+        self.reserve_ms += 1;
+        self.prime = (self.reserve_ms * self.rate as usize).div_ceil(1000);
         self.stats.prime.store(self.prime, Ordering::Relaxed);
     }
 
@@ -584,32 +658,54 @@ impl<const N: usize> Worker<N> {
                 0
             };
             if !pending && !high && self.stats.frames.load(Ordering::Relaxed) > 0 {
-                // Count the part of the reserve still in the reorder queue,
-                // even when the current pair is complete. A fixed timing
-                // difference between ports is not device clock drift.
-                let held = if incomplete.is_some() || self.timeline.waiting_for_partner() {
-                    self.timeline.depth().min(self.budget - MS)
-                } else {
-                    0
-                };
-                let error =
-                    (fill as f64 - target as f64 + quantum as f64 * 0.5) / self.base + held as f64;
-                self.filtered += (error - self.filtered) * 0.01;
+                // Measure all audio between the network and the speaker, so
+                // only clock drift can move the sum. Packets still in the
+                // reorder queue count, so a burst or a lagging port is not
+                // drift. So does the part of the last device period that is
+                // still playing, which removes the callback sawtooth, and
+                // the fraction of a frame held inside the converter.
+                let held = self.timeline.depth().min(self.budget - MS);
+                let until = f64::from_bits(self.stats.played_until_us.load(Ordering::Relaxed));
+                let playing = ((until - now_us as f64) * f64::from(self.rate) / 1e6)
+                    .clamp(-(quantum as f64), 2.0 * quantum as f64);
+                let error = (fill as f64 + playing + self.fraction - target as f64) / self.base
+                    + held as f64;
+                for smooth in 0..2 {
+                    let input = if smooth == 0 { error } else { self.smoothed[0] };
+                    self.smoothed[smooth] += (input - self.smoothed[smooth]) * 0.01;
+                }
+                let filtered = self.smoothed[1];
+                // After an adaptive step the queue takes a few seconds to
+                // reach its new length. Wait for late packets that long only
+                // once the audio to cover the wait is there.
+                // A large clock difference keeps the queue a little short for
+                // good. Five seconds are enough in any case.
+                let filled = -(MS as f64) / 2.0;
+                let settled = self
+                    .adaptive
+                    .as_ref()
+                    .is_some_and(|a| now_us >= a.next_increase_us + 4_000_000);
+                if self.budget < self.reserve_ms * MS
+                    && (settled || error > filled && filtered > filled)
+                {
+                    self.budget = self.reserve_ms * MS;
+                }
                 // Normal drift stays within 1000 ppm. The 100 ms
-                // filter smooths the callback sawtooth. A sustained
+                // filters smooth what is left of scheduling jitter. A sustained
                 // error beyond 1.5 ms needs a faster response in either
                 // direction. Use the same ratio for all tracks and keep
                 // it inside the converter's [1/1.01, 1.01] range.
-                let normal = (-self.filtered * 0.000015).clamp(-0.001, 0.001);
-                let excess = (self.filtered.abs() - 1.5 * MS as f64).max(0.0);
-                let desired =
-                    (normal - excess.copysign(self.filtered) * 0.00015).clamp(-0.0098, 0.01);
+                let normal = (-filtered * 0.000015).clamp(-0.001, 0.001);
+                let urgent = self.smoothed[0];
+                let excess = (urgent.abs() - 1.5 * MS as f64).max(0.0);
+                let desired = (normal - excess.copysign(urgent) * 0.00015).clamp(-0.0098, 0.01);
                 self.correction += (desired - self.correction).clamp(-0.00008, 0.00008);
                 self.peak_correction = self.peak_correction.max(self.correction.abs());
                 if self.correction.abs() > 0.001 {
                     self.catchup_ms += 1;
                 }
             }
+            let before = std::mem::replace(&mut self.applied, self.correction);
             self.asrc
                 .set_resample_ratio_relative(1.0 + self.correction, true)
                 .map_err(io::Error::other)?;
@@ -617,6 +713,9 @@ impl<const N: usize> Worker<N> {
                 .asrc
                 .process_into_buffer(&self.input, &mut self.output, None)
                 .map_err(io::Error::other)?;
+            // The ratio ramps from the previous correction to this one.
+            let expected = MS as f64 * self.base * (1.0 + (before + self.correction) * 0.5);
+            self.fraction = (self.fraction + expected - n as f64).clamp(-1.0, 1.0);
             if self.ring.slots() < n || self.over_target_ms >= 12 {
                 self.overflow += 1;
                 self.reset();
@@ -660,7 +759,7 @@ impl<const N: usize> Worker<N> {
                 counters,
                 buses: self.timeline.bus_counters(),
                 sides: self.timeline.stereo_counters(),
-                reserve_ms: self.adaptive.as_ref().map(|_| self.budget / MS),
+                reserve_ms: self.adaptive.as_ref().map(|_| self.reserve_ms),
                 peaks: self.peaks,
             })
             .is_ok()
@@ -835,6 +934,8 @@ pub fn run_live<const N: usize>(args: &Args) -> io::Result<()> {
     if cfg.sample_format() != cpal::SampleFormat::F32
         || channels < 2
         || args.multichannel && channels < N
+        // Sixteen outputs would carry eight stereo tracks and drop the rest.
+        || N == STEREO && !args.silent && (CH..N).contains(&channels)
     {
         return Err(io::Error::other(format!(
             "need an F32 device with stereo or the requested {N} outputs"
@@ -1652,15 +1753,15 @@ mod tests {
                     out.drain(&mut buf, CH);
                 }
                 if n >= 5000 {
-                    peak = peak.max(w.filtered.abs());
+                    peak = peak.max(w.smoothed[1].abs());
                 }
             }
             let under = w.stats.under.load(Ordering::Relaxed);
-            eprintln!("quantum={quantum} direction={speed} under={under} overflow={} peak_error_ms={:.3} final_error_ms={:.3} extra_ms={}", w.overflow,peak/48.0,w.filtered/48.0,w.catchup_ms);
+            eprintln!("quantum={quantum} direction={speed} under={under} overflow={} peak_error_ms={:.3} final_error_ms={:.3} extra_ms={}", w.overflow,peak/48.0,w.smoothed[1]/48.0,w.catchup_ms);
             assert_eq!((under, w.overflow), (0, 0));
             assert!(w.catchup_ms > 0);
             assert!(peak < 4.0 * MS as f64);
-            assert!(w.filtered.abs() < MS as f64);
+            assert!(w.smoothed[1].abs() < MS as f64);
         }
     }
 
@@ -2136,16 +2237,22 @@ mod tests {
     // With a 250 ppm clock difference the device callback slides through
     // every phase of the packet grid, and some 3.1 ms bursts then miss a
     // fixed 4 ms reserve in either profile. The 5010/5012 flows must add nothing:
-    // all 40 channels behave exactly like the 22-channel profile.
+    // 40 channels do no worse than the 22-channel profile.
     #[test]
     fn stereo_tracks_track_the_22_channel_profile_under_drift_and_stalls() {
         for quantum in [64, 128] {
             for stagger in [0, 500] {
                 for ppm in [250, -250] {
-                    assert_eq!(
-                        jitter_trial::<STEREO>("4", quantum, stagger, ppm, false, None),
-                        jitter_trial::<FULL>("4", quantum, stagger, ppm, false, None),
-                        "{ppm} ppm, {quantum} frames, {stagger} us stagger"
+                    let (stereo, _) =
+                        jitter_trial::<STEREO>("4", quantum, stagger, ppm, false, None);
+                    let (full, _) = jitter_trial::<FULL>("4", quantum, stagger, ppm, false, None);
+                    assert!(
+                        stereo.0 <= full.0
+                            && stereo.1 <= full.1
+                            && stereo.2 <= full.2
+                            && stereo.3 == 0
+                            && stereo.4 <= full.4,
+                        "{ppm} ppm, {quantum} frames, {stagger} us: {stereo:?} vs {full:?}"
                     );
                 }
                 // Batched worker stalls. Each flow here has its own delay
@@ -2215,20 +2322,305 @@ mod tests {
         w.adjust_reserve(0);
         assert_eq!((w.budget, w.prime), (4 * MS, 177));
 
+        // The wait for late packets grows only once the queue has.
         w.timeline.late = 1;
         w.adjust_reserve(10);
-        assert_eq!((w.budget, w.prime), (5 * MS, 221));
+        assert_eq!((w.reserve_ms, w.budget, w.prime), (5, 4 * MS, 221));
         w.timeline.late = 2;
         w.adjust_reserve(11);
         w.adjust_reserve(2_000_000);
-        assert_eq!(w.budget, 5 * MS);
+        assert_eq!(w.reserve_ms, 5);
 
+        // An underrun counts once the same stream has played on.
         w.stats.under.store(1, Ordering::Release);
         w.adjust_reserve(3_000_000);
+        assert_eq!(w.reserve_ms, 5);
+        w.timeline.packets = [2, 2];
+        w.adjust_reserve(3_002_000);
+        assert_eq!((w.reserve_ms, w.prime), (6, 265));
         w.stats.under.store(2, Ordering::Release);
-        w.adjust_reserve(4_000_000);
-        assert_eq!((w.budget, w.prime), (6 * MS, 265));
+        w.adjust_reserve(5_000_000);
+        w.timeline.packets = [4, 4];
+        w.adjust_reserve(5_002_000);
+        assert_eq!((w.reserve_ms, w.prime), (6, 265));
         assert_eq!(out.stats.prime.load(Ordering::Relaxed), 265);
+    }
+
+    // Play `seconds` of a running stereo stream on simulated clocks. `delay`
+    // gives each packet's lateness in microseconds, or None for a loss.
+    fn stereo_play(
+        w: &mut Worker<STEREO>,
+        out: &mut Output<STEREO>,
+        ticks: std::ops::Range<u32>,
+        quantum: usize,
+        delay: impl Fn(usize, u32) -> Option<u64>,
+    ) {
+        let mut events = Vec::new();
+        for n in ticks.clone() {
+            for flow in [2, 3, 4, 0, 1] {
+                if let Some(late) = delay(flow, n) {
+                    events.push((u64::from(n) * 1000 + late, flow, n));
+                }
+            }
+        }
+        events.sort_by_key(|e| e.0);
+        let mut events = events.into_iter().peekable();
+        let mut buf = vec![0.0; quantum * STEREO];
+        let mut callback = u64::from(ticks.start) * 48 / quantum as u64;
+        while callback * quantum as u64 / 48 < u64::from(ticks.end) {
+            let now = callback * quantum as u64 * 1000 / 48;
+            while let Some((at, flow, n)) = events.next_if(|e| e.0 <= now) {
+                let q = &mut w.timeline;
+                match flow {
+                    2 => stereo_bus_tick(q, n),
+                    3 | 4 => upper_tick(q, flow - 3, n, UPPER_SSRC[flow - 3]),
+                    _ => net::stereo_packet(q, flow, n),
+                }
+                w.pump_with(at, |_, _| Ok(())).unwrap();
+            }
+            w.pump_with(now, |_, _| Ok(())).unwrap();
+            out.drain_at(&mut buf, STEREO, now);
+            callback += 1;
+        }
+    }
+
+    #[test]
+    fn late_packets_on_any_port_raise_the_adaptive_reserve() {
+        for port in [0, 1, 2, 3, 4] {
+            let (mut w, mut out) = stereo_worker(&["--max-latency-ms", "8"]);
+            stereo_play(&mut w, &mut out, 0..3000, 64, |flow, n| {
+                Some(if flow == port && n % 1000 == 500 {
+                    6000
+                } else {
+                    0
+                })
+            });
+            assert!(w.reserve_ms > 4 && w.timeline.late > 0, "flow {port}");
+            assert_eq!(w.stats.under.load(Ordering::Relaxed), 0, "flow {port}");
+        }
+    }
+
+    #[test]
+    fn stopping_the_sender_does_not_raise_the_adaptive_reserve() {
+        let (mut w, mut out) = stereo_worker(&["--max-latency-ms", "8"]);
+        for take in 0..4 {
+            // One second of audio, then one second of silence.
+            let start = take * 2000;
+            stereo_play(&mut w, &mut out, start..start + 2000, 64, |_, n| {
+                (n < start + 1000).then_some(0)
+            });
+        }
+        assert_eq!(w.stats.under.load(Ordering::Relaxed), 4);
+        assert_eq!(w.reserve_ms, 4);
+    }
+
+    #[test]
+    fn a_loss_soon_after_an_adaptive_step_costs_one_flow_not_every_channel() {
+        for quantum in [64, 128, 256] {
+            for after in [20, 200, 800, 1200, 1600, 2500] {
+                let (mut w, mut out) = stereo_worker(&["--max-latency-ms", "8"]);
+                stereo_play(&mut w, &mut out, 0..6000, quantum, |flow, n| {
+                    match (flow, n) {
+                        (1, 1500) => Some(6000),
+                        (1, _) if n == 1500 + after => None,
+                        _ => Some(u64::from(n) * 43 % 150),
+                    }
+                });
+                let context = format!("{quantum} frames, {after} ms after the step");
+                assert_eq!((w.reserve_ms, w.budget), (5, 5 * MS), "{context}");
+                assert_eq!(w.stats.under.load(Ordering::Relaxed), 0, "{context}");
+                assert_eq!(w.timeline.missing, 2 * MS as u64, "{context}");
+            }
+        }
+    }
+
+    // The residual, in dB, of a tone after the best-fitting sine near `w`.
+    fn distortion(y: &[f32], w: f64) -> f64 {
+        let fit = |w: f64| {
+            let (mut cc, mut ss, mut cs, mut yc, mut ys, mut yy) = (0., 0., 0., 0., 0., 0.);
+            for (i, &v) in y.iter().enumerate() {
+                let ((s, c), v) = ((w * i as f64).sin_cos(), f64::from(v));
+                cc += c * c;
+                ss += s * s;
+                cs += c * s;
+                yc += v * c;
+                ys += v * s;
+                yy += v * v;
+            }
+            let d = cc * ss - cs * cs;
+            let (a, b) = ((yc * ss - ys * cs) / d, (ys * cc - yc * cs) / d);
+            ((yy - a * yc - b * ys).max(0.0) / yy).max(1e-16)
+        };
+        let (mut lo, mut hi) = (w * (1.0 - 5e-5), w * (1.0 + 5e-5));
+        for _ in 0..50 {
+            let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+            if fit(a) < fit(b) {
+                hi = b;
+            } else {
+                lo = a;
+            }
+        }
+        10.0 * fit((lo + hi) / 2.0).log10()
+    }
+
+    // The correction must follow the two clocks, not the device callback.
+    // Any ripple in it modulates the pitch of every channel. A 10 kHz tone
+    // near full scale shows it best.
+    #[test]
+    fn clock_correction_adds_no_audible_modulation() {
+        const TONE: f64 = 2.0 * std::f64::consts::PI * 10_000.0 / 48_000.0;
+        for quantum in [64, 128, 512] {
+            for ppm in [0u64, 20, 250] {
+                for (jitter, limit) in [(0, -95.0), (100, -65.0)] {
+                    let (mut w, mut out) = pair(RATE, "4");
+                    let mut buf = vec![0.0; quantum * CH];
+                    let mut played = Vec::new();
+                    let (mut n, mut arrival, mut seed) = (0u32, 0u64, 1u64);
+                    for callback in 0..25 * 48_000 / quantum as u64 {
+                        let now = callback * quantum as u64 * 1_000_000_000_000
+                            / (48_000 * (1_000_000 + ppm));
+                        while arrival <= now {
+                            let mut bytes = [0u8; 12 + MS * 8 * 3];
+                            bytes[..2].copy_from_slice(&[0x80, 96]);
+                            bytes[2..4].copy_from_slice(&(n as u16).to_be_bytes());
+                            bytes[4..8].copy_from_slice(&(n * MS as u32).to_be_bytes());
+                            for (i, sample) in bytes[12..].chunks_exact_mut(3).enumerate() {
+                                let at = f64::from(n) * MS as f64 + (i / 8) as f64;
+                                let v = ((TONE * at).sin() * 0.9 * 8_388_607.0).round() as i32;
+                                sample.copy_from_slice(&v.to_be_bytes()[1..]);
+                            }
+                            for flow in 0..2 {
+                                bytes[11] = flow as u8 + 1;
+                                net::inject(&mut w.timeline, flow, &bytes);
+                            }
+                            w.pump_with(arrival, |_, _| Ok(())).unwrap();
+                            n += 1;
+                            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            arrival = u64::from(n) * 1000
+                                + if jitter > 0 { (seed >> 33) % jitter } else { 0 };
+                        }
+                        out.drain_at(&mut buf, CH, now);
+                        played.extend(buf.chunks_exact(CH).map(|frame| frame[0]));
+                    }
+                    let mut levels: Vec<f64> = (18..25)
+                        .map(|s| {
+                            let pitch = TONE / (1.0 + ppm as f64 * 1e-6);
+                            distortion(&played[s * 48_000 - 24_000..][..4800], pitch)
+                        })
+                        .collect();
+                    levels.sort_by(f64::total_cmp);
+                    let worst = levels[levels.len() - 1];
+                    let context =
+                        format!("{quantum} frames, {ppm} ppm, {jitter} us: {worst:.1} dB");
+                    eprintln!("{context}");
+                    assert!(worst < limit, "{context}");
+                    assert_eq!(w.stats.under.load(Ordering::Relaxed), 0, "{context}");
+                }
+            }
+        }
+    }
+
+    // Virtual machines and busy Macs deliver device callbacks late or two at
+    // a time. The device still plays at a steady rate, so the correction
+    // must stay near zero and no audio may be lost.
+    #[test]
+    fn uneven_callback_delivery_is_not_clock_drift() {
+        for quantum in [128u64, 256, 512] {
+            for pattern in [
+                [0, 0, 0, 0],
+                [1000, 0, 1000, 0],
+                [900, 0, 400, 0],
+                [0, 0, 0, 900],
+            ] {
+                let (mut w, mut out) = pair(RATE, "20");
+                let mut buf = vec![0.0; quantum as usize * CH];
+                let mut n = 0;
+                for callback in 0..20 * 48_000 / quantum {
+                    // Lateness in thousandths of a period.
+                    let late = quantum * pattern[callback as usize % 4] / 48;
+                    let now = callback * quantum * 1000 / 48 + late;
+                    while n * 1000 <= now {
+                        for flow in 0..2 {
+                            net::test_packet(&mut w.timeline, flow, n as u32);
+                        }
+                        w.pump_with(n * 1000, |_, _| Ok(())).unwrap();
+                        n += 1;
+                    }
+                    out.drain_at(&mut buf, CH, now);
+                    if callback == 10 * 48_000 / quantum {
+                        // Settled: the reserve can start a period off.
+                        w.peak_correction = 0.0;
+                        w.catchup_ms = 0;
+                    }
+                }
+                let context = format!("{quantum} frames, {pattern:?}");
+                assert!(
+                    w.peak_correction < 100e-6,
+                    "{context}: {}",
+                    w.peak_correction
+                );
+                assert_eq!((w.catchup_ms, w.overflow), (0, 0), "{context}");
+                assert_eq!(w.stats.under.load(Ordering::Relaxed), 0, "{context}");
+            }
+        }
+    }
+
+    // Run 25 simulated seconds. `device` maps a callback's number to when it
+    // runs, in microseconds. Returns the worker after the last packet.
+    fn steady_play(extra: &[&str], quantum: u64, device: impl Fn(u64) -> u64) -> Worker<CH> {
+        let mut argv = vec!["spante-rx", "--null", "--split", "--latency-ms", "4"];
+        argv.extend(extra);
+        let (mut w, mut out) = Worker::<CH>::new(&Args::parse_from(argv), RATE).unwrap();
+        let mut buf = vec![0.0; quantum as usize * CH];
+        let (mut n, mut callback) = (0u64, 0);
+        loop {
+            let now = device(callback);
+            while n * 1000 <= now {
+                if n == 25_000 {
+                    return w;
+                }
+                // One late packet a second, for the adaptive reserve.
+                let late = w.adaptive.is_some() && n % 1000 == 500;
+                for flow in 0..2 {
+                    if !(late && flow == 1) {
+                        net::test_packet(&mut w.timeline, flow, n as u32);
+                    }
+                    if late && n > 6 && flow == 0 {
+                        net::test_packet(&mut w.timeline, 1, n as u32 - 6);
+                    }
+                }
+                w.pump_with(n * 1000, |_, _| Ok(())).unwrap();
+                n += 1;
+            }
+            out.drain_at(&mut buf, CH, now);
+            callback += 1;
+        }
+    }
+
+    #[test]
+    fn a_device_that_skips_periods_is_not_chased_as_drift() {
+        for (quantum, skipped) in [(256, 4), (512, 1), (512, 4), (1024, 4)] {
+            let w = steady_play(&[], quantum, |c| {
+                let lost = if c * quantum > 480_000 { skipped } else { 0 };
+                (c + lost) * quantum * 1000 / 48
+            });
+            eprintln!(
+                "{quantum} frames, {skipped} skipped: extra {} ms, peak {:.0} ppm, resets {}",
+                w.catchup_ms,
+                w.peak_correction * 1e6,
+                w.overflow
+            );
+            assert!(w.catchup_ms < 1200, "{quantum} {skipped}: {}", w.catchup_ms);
+            assert!(w.smoothed[1].abs() < 12.0, "{quantum} {skipped}");
+        }
+    }
+
+    #[test]
+    fn the_wait_for_late_packets_grows_even_with_a_fast_device_clock() {
+        let w = steady_play(&["--max-latency-ms", "6"], 64, |c| {
+            c * 64 * 1_000_000_000 / (48 * 1_000_500)
+        });
+        assert_eq!((w.reserve_ms, w.budget), (6, 6 * MS));
     }
 
     #[test]

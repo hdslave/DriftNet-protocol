@@ -241,8 +241,9 @@ fn drain_available(
     for _ in 1..32 {
         // Give file capture a chance to write complete pairs before a
         // later packet in the same burst can reset the receive timeline.
-        let ready =
-            (capture || timeline.depth() == MS) && timeline.complete(MS) && !timeline.needs_aux();
+        let ready = (capture || timeline.depth() == MS)
+            && timeline.complete(MS)
+            && !timeline.wait_for_aux();
         if ready || !read(timeline)? {
             break;
         }
@@ -265,18 +266,26 @@ pub fn listen(args: &Args) -> io::Result<Receiver> {
             "first port too high for the stereo bus or track flows",
         ));
     }
-    let mut sockets = vec![open_socket(args, port)?];
-    if args.split {
-        sockets.push(open_socket(args, port + 2)?);
-    }
-    for i in 0..aux {
+    // The sender transmits the auxiliary flows first in every tick. Open
+    // their ports first too, so a receiver that joins a running stream does
+    // not start on a tick whose auxiliary packets it was too late to hear.
+    let mut extra = Vec::new();
+    for i in (0..aux).rev() {
         let aux_port = port + 4 + 2 * i as u16;
-        sockets.push(open_socket(args, aux_port)?);
+        extra.insert(0, open_socket(args, aux_port)?);
         eprintln!(
             "{} on UDP {aux_port}",
             ["stereo buses", "stereo tracks 9-12", "stereo tracks 13-16"][i]
         );
     }
+    let mut sockets = Vec::new();
+    let upper = args
+        .split
+        .then(|| open_socket(args, port + 2))
+        .transpose()?;
+    sockets.push(open_socket(args, port)?);
+    sockets.extend(upper);
+    sockets.extend(extra);
     for socket in &sockets {
         socket.set_nonblocking(true)?;
     }
@@ -597,10 +606,6 @@ impl Timeline {
         self.aux[i].is_some() && self.cursor.and_then(|ts| self.aux_slot_at(i, ts)).is_none()
     }
 
-    fn needs_aux(&self) -> bool {
-        (0..AUX_FLOWS).any(|i| self.aux_missing(i))
-    }
-
     // Auxiliary flows still worth waiting for at the cursor, as flow bits.
     // An active flow can use the tracks' existing reorder budget. Never
     // repeatedly hold tracks for a disconnected port or a legacy sender.
@@ -700,10 +705,6 @@ impl Timeline {
             .is_some_and(|(ts, cursor)| (cursor.wrapping_sub(ts) as usize) < budget)
     }
 
-    pub fn waiting_for_partner(&self) -> bool {
-        self.split && self.frames.back().is_some_and(|s| s.mask != 3)
-    }
-
     pub fn missing_half(&self) -> Option<usize> {
         match self.frames.front()?.mask {
             1 if self.split => Some(1),
@@ -725,6 +726,12 @@ impl Timeline {
         self.frames.drain(..count);
         self.cursor = self.cursor.map(|c| c.wrapping_add(count as u32));
         self.missing += 2 * count as u64;
+        let stereo = self.stereo_layout();
+        for (i, aux) in self.aux.iter_mut().enumerate() {
+            if let Some(aux) = aux.as_mut().filter(|_| i == BUS || stereo) {
+                aux.missing += count as u64;
+            }
+        }
         true
     }
 
@@ -830,16 +837,18 @@ impl Timeline {
             if let Some(width) = self.aux[i].as_ref().and_then(|a| a.accepts(b)) {
                 let aux = self.aux[i].as_mut().unwrap();
                 aux.insert(b, width);
-                // A matching late packet reopens the reorder window,
-                // including when the flow always trails the track pair.
-                if aux.consecutive_gaps >= 3 {
-                    let ts = u32::from_be_bytes(b[4..8].try_into().unwrap());
-                    if self
-                        .cursor
-                        .is_some_and(|now| now.wrapping_sub(ts) < (100 * MS) as u32)
-                        && self.aux_slot_at(i, ts).is_some()
-                    {
-                        self.aux[i].as_mut().unwrap().consecutive_gaps = 0;
+                // A packet of this session that arrives behind the cursor is
+                // late, like one of the first two flows. It also reopens the
+                // reorder window, including when the flow always trails.
+                let ts = u32::from_be_bytes(b[4..8].try_into().unwrap());
+                let behind = self.cursor.map(|now| now.wrapping_sub(ts) as usize);
+                if behind.is_some_and(|n| n < 100 * MS) && self.aux_slot_at(i, ts).is_some() {
+                    if self.played && behind != Some(0) {
+                        self.late += 1;
+                    }
+                    let aux = self.aux[i].as_mut().unwrap();
+                    if aux.consecutive_gaps >= 3 {
+                        aux.consecutive_gaps = 0;
                     }
                 }
                 return;
@@ -876,7 +885,10 @@ impl Timeline {
         if changed && b[1] & 128 == 0 && !self.allow_unmarked_change(&d, ts, ssrc, seq) {
             return;
         }
-        if changed || diff > (MAX_DEPTH - count) as i32 {
+        // Ten seconds behind is not a late packet. RTP time wraps every 25
+        // hours, so this is how a long sleep looks from here.
+        let jumped = diff > (MAX_DEPTH - count) as i32 || diff < -10 * RATE as i32;
+        if changed || jumped {
             self.restart(changed, d.arrival);
         } else if self.split && diff % MS as i32 != 0 {
             // Relative alignment survives arbitrary RTP start times and
@@ -886,6 +898,12 @@ impl Timeline {
         }
         // One layout per session. A sender switches only with a new SSRC.
         let pt = b[1] & 0x7f;
+        if self.layout.is_none() && pt == PT_MONO {
+            // The counts describe the current session. Mono has no such flows.
+            for aux in self.aux[1..].iter_mut().flatten() {
+                (aux.received, aux.missing) = (0, 0);
+            }
+        }
         if *self.layout.get_or_insert(pt) != pt {
             self.invalid += 1;
             return;
@@ -1095,7 +1113,7 @@ mod tests {
                 456,
                 12,
             );
-            assert!(q.needs_aux());
+            assert!(q.aux_missing(BUS));
             // An unrelated marker on the bus port cannot reset the pair.
             b[1] |= 128;
             inject(&mut q, 2, &b);
@@ -1499,6 +1517,28 @@ mod tests {
         send(&mut q, 0, 3, 0, 1, 0x10);
         assert_eq!(q.restarts, 2);
         assert_eq!(q.pop()[2], 0.125);
+    }
+
+    // Asleep for more than half of the RTP clock's range, the stream seems to
+    // go back in time. It must play again, not count as late forever.
+    #[test]
+    fn a_stream_returns_after_half_the_timestamp_range() {
+        for jump in [1 << 20, 1 << 30, 1 << 31, 3 << 30] {
+            let mut q = Timeline::new(true);
+            for f in 0..2 {
+                send(&mut q, f, f as u32 + 1, 0, 0, 1);
+            }
+            q.pop_ms(|_, _| ());
+            let ticks = jump / MS as u32;
+            for n in 0..3 {
+                for f in 0..2 {
+                    let ts = (ticks + n) * MS as u32;
+                    send(&mut q, f, f as u32 + 1, (ticks + n) as u16, ts, 1);
+                }
+            }
+            assert!(q.complete(3 * MS), "{jump}");
+            assert_eq!((q.restarts, q.late), (1, 0), "{jump}");
+        }
     }
 
     #[test]

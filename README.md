@@ -12,7 +12,8 @@ One installer includes the app and the **DriftNet SP-16** CoreAudio device.
 The [setup guide](https://github.com/hdslave/DriftNet/blob/main/mac/README.md)
 covers installation, Auto discovery and DAW input assignments.
 
-The direct link uses two track streams and an optional bus stream at 48 kHz. It needs
+The direct link uses two track streams and an optional bus stream at 48 kHz,
+or five streams with [stereo tracks](#stereo-tracks). It needs
 no clock server. [External synchronization](#clock-and-session-descriptions)
 is optional. Physical SP-16 latency and AES67 interoperability still need
 validation. Use a trusted wired LAN. The streams are unencrypted.
@@ -89,6 +90,9 @@ Add `--buses --stereo` to the receiver for 40 channels.
 | 37–38 | Headphone mix |
 | 39–40 | Dry INPUT L/R, before any effect |
 
+No released DriftOS build sends this layout yet. DriftOS 0.0.6-alpha sends the
+two mono track streams.
+
 A sender without the stereo layout still plays, with each track the same on
 both sides and the input silent. `--track 7` monitors track 7 in stereo and
 `--preview --bus input` the input. Permit UDP 5010 and 5012 as well. All five
@@ -98,19 +102,22 @@ carries. See [stereo tracks](docs/link.md#stereo-tracks).
 ## Routing
 
 With the split live receiver, add `--latency-ms 4 --max-latency-ms 8` to
-start at 4 ms and let underruns or late packets raise the reserve for the
-session. Each increase adds 1 ms, at most once per second. Omitting
+start at 4 ms and let interruptions or late packets on any port raise the
+reserve for the session. Each increase adds 1 ms, at most once per second.
+Stopping the sender does not count as an interruption. Omitting
 `--max-latency-ms` selects a fixed reserve.
 
 Append `--device "name substring"` to choose an output. The receiver uses its
 current sample rate and defaults to its current buffer size. Use an F32 device.
-With 16 or more outputs, tracks go to channels 1–16. With 2–15 outputs the first
-stereo pair gets the mono average. Extra outputs are silent.
+With 16 or more outputs, tracks go to channels 1–16. `--stereo` needs 40
+outputs, or a two-channel device. With 2–15 outputs the first stereo pair gets
+the average of the tracks. Extra outputs are silent.
 
 - On a two-channel device, `--preview` mixes the tracks at one quarter of
   their summed level and rounds off peaks above 0.75. Start with low volume.
-- Use `--track 7` to monitor track 7 on both sides.
-- Use `--multichannel` to require 16 separate outputs, or 22 with `--buses`. A DAW needs a multichannel
+- Use `--track 7` to monitor track 7, in stereo with `--stereo`.
+- Use `--multichannel` to require 16 separate outputs, 22 with `--buses` or 40
+  with `--stereo`. A DAW needs a multichannel
   loopback device or an interface with internal routing. This CLI does not
   install a virtual audio driver.
 - Capture the network samples before resampling with the following command.
@@ -124,7 +131,7 @@ stereo pair gets the mono average. Extra outputs are silent.
 For multicast, use `driftnet=239.16.0.16`. On the SP-16 this selects `eth0`
 unless you set `driftnet_interface`. On the Mac replace `--group 0.0.0.0` with
 `--group 239.16.0.16 --interface <Mac Ethernet IPv4>`. Permit UDP ports
-5004 and 5006, plus 5008 for the buses. All streams use the same destination.
+5004 and 5006, plus 5008 for the buses and 5010 and 5012 for stereo tracks. All streams use the same destination.
 
 ## Clock and session descriptions
 
