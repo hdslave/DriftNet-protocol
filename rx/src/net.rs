@@ -23,6 +23,14 @@ const PT_STEREO: u8 = 97;
 // The stereo layout at the SP-16 engine's own rate: its samples, unconverted.
 // The RTP clock and the 48-frame packets count 44.1 kHz frames.
 const PT_NATIVE: u8 = 98;
+// One extra packet a tick: which flows it covers, then the XOR of their
+// payloads. With it, any single lost packet is rebuilt exactly.
+const PT_REPAIR: u8 = 99;
+const REPAIR_FLOW: usize = 2 + AUX_FLOWS;
+const REPAIR_TAG: u32 = 0x60000000;
+const REPAIR_HEADER: usize = 12 + 4;
+const REPAIR_SIZE: usize = REPAIR_HEADER + 3 * AUX_CH * MS;
+const FLOWS: usize = REPAIR_FLOW + 1;
 pub const NATIVE_RATE: u32 = 44100;
 const AUX_CH: usize = 8;
 pub type AuxFrames = [[f32; AUX_CH]; MS];
@@ -95,6 +103,16 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    // The ports in turn, from `first`. The repair port comes last: a packet
+    // that has arrived must not be rebuilt only because it was not read yet.
+    fn turn(&self, first: usize) -> impl Iterator<Item = usize> {
+        let all = self.sockets.len();
+        let audio = all.min(REPAIR_FLOW);
+        (0..audio)
+            .map(move |i| (first + i) % audio)
+            .chain(audio..all)
+    }
+
     // Return whether the socket advanced, even when the datagram was
     // filtered out. A valid packet may already be queued behind it.
     fn read_port(&mut self, flow: usize, timeline: &mut Timeline) -> io::Result<bool> {
@@ -133,7 +151,7 @@ impl Receiver {
         if self.sockets.len() < 2 {
             return Ok(());
         }
-        let mut fds = [-1; 2 + AUX_FLOWS];
+        let mut fds = [-1; FLOWS];
         for (fd, socket) in fds.iter_mut().zip(&self.sockets) {
             *fd = socket.as_raw_fd();
         }
@@ -196,7 +214,7 @@ impl Receiver {
     // second port or let a busy socket starve playout or the stop deadline.
     pub fn receive(&mut self, timeline: &mut Timeline) -> io::Result<()> {
         let n = self.sockets.len();
-        let mut fds: [PollFd; 2 + AUX_FLOWS] =
+        let mut fds: [PollFd; FLOWS] =
             std::array::from_fn(|i| PollFd::new(&self.sockets[i.min(n - 1)], PollFlags::IN));
         let timeout = Timespec {
             tv_sec: 0,
@@ -214,19 +232,15 @@ impl Receiver {
         } else {
             self.next
         };
-        let Some(first) = (0..n)
-            .map(|i| (preferred + i) % n)
-            .find(|&i| !fds[i].revents().is_empty())
-        else {
+        let Some(first) = self.turn(preferred).find(|&i| !fds[i].revents().is_empty()) else {
             return Ok(());
         };
         if !self.read_port(first, timeline)? || n == 1 {
             return Ok(());
         }
         drain_available(timeline, self.capture, |q| {
-            let preferred = self.next;
-            for i in 0..n {
-                if self.read_port((preferred + i) % n, q)? {
+            for flow in self.turn(self.next) {
+                if self.read_port(flow, q)? {
                     return Ok(true);
                 }
             }
@@ -264,7 +278,8 @@ pub fn listen(args: &Args) -> io::Result<Receiver> {
     } else {
         usize::from(args.buses)
     };
-    if aux > 0 && usize::from(port) + 2 + 2 * aux > usize::from(u16::MAX) {
+    let highest = 2 + 2 * aux + 2 * usize::from(args.repair);
+    if aux > 0 && usize::from(port) + highest > usize::from(u16::MAX) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "first port too high for the stereo bus or track flows",
@@ -273,6 +288,9 @@ pub fn listen(args: &Args) -> io::Result<Receiver> {
     // The sender transmits the auxiliary flows first in every tick. Open
     // their ports first too, so a receiver that joins a running stream does
     // not start on a tick whose auxiliary packets it was too late to hear.
+    let repair = args
+        .repair
+        .then(|| open_socket(args, port + 2 * REPAIR_FLOW as u16));
     let mut extra = Vec::new();
     for i in (0..aux).rev() {
         let aux_port = port + 4 + 2 * i as u16;
@@ -290,6 +308,12 @@ pub fn listen(args: &Args) -> io::Result<Receiver> {
     sockets.push(open_socket(args, port)?);
     sockets.extend(upper);
     sockets.extend(extra);
+    match repair {
+        // Audio does not depend on it. Without the port, carry on as before.
+        Some(Err(e)) => eprintln!("no repair packets: {e}"),
+        Some(Ok(socket)) => sockets.push(socket),
+        None => (),
+    }
     for socket in &sockets {
         socket.set_nonblocking(true)?;
     }
@@ -313,7 +337,7 @@ pub fn listen(args: &Args) -> io::Result<Receiver> {
 }
 
 pub fn ready() -> io::Result<()> {
-    if let Ok(path) = std::env::var("SPANTE_READY_FILE") {
+    if let Ok(path) = std::env::var("DRIFTNET_READY_FILE") {
         std::fs::write(path, "ready")?;
     }
     Ok(())
@@ -512,8 +536,40 @@ fn l24(s: &[u8]) -> f32 {
     i32::from_be_bytes([s[0], s[1], s[2], 0]) as f32 / 2147483648.0
 }
 
+struct Repair {
+    seq: u16,
+    timestamp: u32,
+    ssrc: u32,
+    // Flow bits: covered by this packet, and rebuilt from it.
+    covers: u8,
+    rebuilt: u8,
+    // When, until its original arrives.
+    at: Option<Instant>,
+    xor: [[i32; AUX_CH]; MS],
+}
+
+impl Repair {
+    // Samples come from 24-bit integers, which f32 holds exactly, so this
+    // returns the bits that were on the wire.
+    fn mix(&mut self, samples: &[f32], frame: usize) {
+        for (x, s) in self.xor[frame].iter_mut().zip(samples) {
+            *x ^= (s * 8388608.0) as i32;
+        }
+    }
+
+    fn sample(x: i32) -> f32 {
+        (x << 8) as f32 / 2147483648.0
+    }
+}
+
 pub struct Timeline {
     aux: [Option<Aux>; AUX_FLOWS],
+    repairs: Option<Box<[Option<Repair>]>>,
+    pub repaired: u64,
+    // Packets lost from ports that otherwise deliver. A port that stays
+    // silent counts three, not one per tick.
+    pub losses: u64,
+    gap_run: [u8; 2],
     // Track layout of the current session, from its payload type. A session
     // never mixes layouts; a restart clears it.
     layout: Option<u8>,
@@ -541,6 +597,10 @@ impl Timeline {
         Self {
             split,
             aux: Default::default(),
+            repairs: None,
+            repaired: 0,
+            losses: 0,
+            gap_run: [0; 2],
             layout: None,
             accept_stereo: false,
             sources: Default::default(),
@@ -577,6 +637,9 @@ impl Timeline {
             timeline.aux[BUS] = Some(Aux::new(forms, AUX_TAGS[BUS]));
         }
         timeline.accept_stereo = args.stereo;
+        if args.repair {
+            timeline.repairs = Some((0..128).map(|_| None).collect());
+        }
         if args.stereo {
             for (aux, &tag) in timeline.aux.iter_mut().zip(&AUX_TAGS).skip(1) {
                 let forms = [(STEREO_CH, PT_STEREO), (STEREO_CH, PT_NATIVE)];
@@ -586,25 +649,177 @@ impl Timeline {
         timeline
     }
 
-    // Match all three RTP fields, including across sequence and timestamp wrap.
-    // The upper stream can anchor auxiliary flows during a lower-port outage.
-    fn aux_slot_at(&self, i: usize, ts: u32) -> Option<usize> {
-        let aux = self.aux[i].as_ref()?;
+    // The sequence number at `ts` and the session's lower track SSRC. The
+    // upper stream can anchor the other flows during a lower-port outage.
+    fn anchor(&self, ts: u32) -> Option<(u16, u32)> {
         let source = if self.sources[0].last.is_some() { 0 } else { 1 };
         let (seq, stamp, _) = self.sources[source].last?;
         let ticks = (ts.wrapping_sub(stamp) as i32) / MS as i32;
-        let expected = seq.wrapping_add(ticks as u16);
+        let ssrc = self.sources[source].ssrc? ^ if source == 0 { 0 } else { 0x80000000 };
+        Some((seq.wrapping_add(ticks as u16), ssrc))
+    }
+
+    // Match all three RTP fields, including across sequence and timestamp wrap.
+    fn aux_slot_at(&self, i: usize, ts: u32) -> Option<usize> {
+        let aux = self.aux[i].as_ref()?;
+        let (expected, ssrc) = self.anchor(ts)?;
         let index = usize::from(expected) % aux.slots.len();
         let packet = aux.slots[index].as_ref()?;
-        let tag = if source == 0 {
-            aux.tag
-        } else {
-            aux.tag ^ 0x80000000
-        };
-        (packet.seq == expected
-            && packet.timestamp == ts
-            && packet.ssrc == self.sources[source].ssrc? ^ tag)
+        (packet.seq == expected && packet.timestamp == ts && packet.ssrc == ssrc ^ aux.tag)
             .then_some(index)
+    }
+
+    fn insert_repair(&mut self, b: &[u8], arrival: Instant) {
+        let valid = b.len() == REPAIR_SIZE && b[0] == 0x80 && b[1] & 0x7f == PT_REPAIR;
+        let Some(repairs) = self.repairs.as_mut().filter(|_| valid) else {
+            self.invalid += 1;
+            return;
+        };
+        let seq = u16::from_be_bytes(b[2..4].try_into().unwrap());
+        let timestamp = u32::from_be_bytes(b[4..8].try_into().unwrap());
+        let ssrc = u32::from_be_bytes(b[8..12].try_into().unwrap());
+        let slot = &mut repairs[usize::from(seq) % 128];
+        // A copy must not forget what the first one rebuilt.
+        if slot
+            .as_ref()
+            .is_some_and(|r| (r.seq, r.timestamp, r.ssrc) == (seq, timestamp, ssrc))
+        {
+            return;
+        }
+        let mut xor = [[0; AUX_CH]; MS];
+        for (out, s) in xor
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(b[REPAIR_HEADER..].chunks_exact(3))
+        {
+            *out = i32::from_be_bytes([0, s[0], s[1], s[2]]);
+        }
+        *slot = Some(Repair {
+            seq,
+            timestamp,
+            ssrc,
+            covers: b[12],
+            rebuilt: 0,
+            at: None,
+            xor,
+        });
+        self.rebuild(timestamp, arrival);
+    }
+
+    // Rebuild the one packet still missing at `ts`, if its repair packet and
+    // all the others are here. Nothing waits for a repair packet: a complete
+    // tick plays at once, and a missing packet is waited for as always.
+    fn rebuild(&mut self, ts: u32, arrival: Instant) {
+        let Some((seq, ssrc)) = self.repairs.as_ref().and_then(|_| self.anchor(ts)) else {
+            return;
+        };
+        let index = usize::from(seq) % 128;
+        let Some(repair) = self.repairs.as_ref().and_then(|r| r[index].as_ref()) else {
+            return;
+        };
+        if repair.seq != seq
+            || repair.timestamp != ts
+            || repair.ssrc != ssrc ^ REPAIR_TAG
+            || repair.rebuilt != 0
+        {
+            return;
+        }
+        // Never a tick that has played. One track flow at least is here.
+        let offset = self.cursor.map_or(-1, |now| ts.wrapping_sub(now) as i32);
+        if offset < 0 || offset as usize + MS > self.frames.len() {
+            return;
+        }
+        let range = offset as usize..offset as usize + MS;
+        let mut here = self.frames[range.start].mask;
+        for i in 0..AUX_FLOWS {
+            here |= u8::from(self.aux_slot_at(i, ts).is_some()) << (2 + i);
+        }
+        let covers = repair.covers;
+        let missing = covers & !here;
+        if missing.count_ones() != 1 || covers >> REPAIR_FLOW != 0 {
+            return;
+        }
+        let flow = missing.trailing_zeros() as usize;
+        if flow >= 2 && self.aux[flow - 2].is_none() {
+            return;
+        }
+        let repair = self.repairs.as_mut().unwrap()[index].as_mut().unwrap();
+        repair.rebuilt = missing;
+        repair.at = Some(arrival);
+        let aux_seq = usize::from(seq);
+        for f in (0..REPAIR_FLOW).filter(|f| covers & here & (1 << f) != 0) {
+            if f < 2 {
+                for (i, slot) in self.frames.range(range.clone()).enumerate() {
+                    repair.mix(&slot.samples[f * AUX_CH..(f + 1) * AUX_CH], i);
+                }
+            } else if let Some(packet) = self.aux[f - 2]
+                .as_ref()
+                .and_then(|a| a.slots[aux_seq % a.slots.len()].as_ref())
+            {
+                for (i, frame) in packet.frames.iter().enumerate() {
+                    repair.mix(frame, i);
+                }
+            }
+        }
+        if flow < 2 {
+            for (slot, xor) in self.frames.range_mut(range).zip(&repair.xor) {
+                slot.mask |= missing;
+                for (out, &x) in slot.samples[flow * AUX_CH..].iter_mut().zip(xor) {
+                    *out = Repair::sample(x);
+                }
+            }
+            self.packets[flow] += 1;
+        } else if let Some(aux) = self.aux[flow - 2].as_mut() {
+            let index = aux_seq % aux.slots.len();
+            aux.slots[index] = Some(AuxPacket {
+                seq,
+                timestamp: ts,
+                ssrc: ssrc ^ aux.tag,
+                frames: std::array::from_fn(|i| {
+                    std::array::from_fn(|c| Repair::sample(repair.xor[i][c]))
+                }),
+            });
+        }
+        self.repaired += 1;
+    }
+
+    // The original of a packet that was rebuilt already. It is neither late
+    // nor needed. If it was only overtaken by its repair packet, it was not
+    // lost either: count those the audio would have missed.
+    fn already_rebuilt(
+        &mut self,
+        flow: usize,
+        seq: u16,
+        ts: u32,
+        ssrc: u32,
+        arrival: Instant,
+    ) -> bool {
+        let tag = match flow {
+            0 => 0,
+            1 => 0x80000000,
+            _ => AUX_TAGS[flow - 2],
+        };
+        // Only in the current session. One that comes back from the last
+        // must meet the checks for a retired source, or its port is lost.
+        if self.repairs.is_none() || self.anchor(ts) != Some((seq, ssrc ^ tag)) {
+            return false;
+        }
+        let Some(repair) = self
+            .repairs
+            .as_mut()
+            .and_then(|r| r[usize::from(seq) % 128].as_mut())
+            .filter(|r| {
+                r.rebuilt & (1 << flow) != 0
+                    && (r.seq, r.timestamp, r.ssrc) == (seq, ts, ssrc ^ tag ^ REPAIR_TAG)
+            })
+        else {
+            return false;
+        };
+        let at = repair.at.take();
+        if at.is_some_and(|t| arrival.saturating_duration_since(t) < Duration::from_millis(2)) {
+            self.repaired -= 1;
+        }
+        true
     }
 
     fn aux_missing(&self, i: usize) -> bool {
@@ -632,16 +847,20 @@ impl Timeline {
     }
 
     // Flow bits the front millisecond still needs: a missing track half,
-    // or once the tracks are complete, any active auxiliary flow.
+    // or once the tracks are complete, any active auxiliary flow. A repair
+    // packet can stand in for any of them.
     pub fn awaited(&self) -> u8 {
-        if self.complete(MS) {
-            return self.aux_awaited();
-        }
-        match self.missing_half() {
-            Some(flow) => 1 << flow,
-            None if self.split => 3,
-            None => 1,
-        }
+        let bits = if self.complete(MS) {
+            self.aux_awaited()
+        } else {
+            match self.missing_half() {
+                Some(flow) => 1 << flow,
+                None if self.split => 3,
+                None => 1,
+            }
+        };
+        let repair = u8::from(bits != 0 && self.repairs.is_some());
+        bits | repair << REPAIR_FLOW
     }
 
     fn take_aux(&mut self, i: usize) -> Option<AuxFrames> {
@@ -653,6 +872,7 @@ impl Timeline {
             return aux.slots[index].take().map(|p| p.frames);
         }
         aux.consecutive_gaps = aux.consecutive_gaps.saturating_add(1);
+        self.losses += u64::from(aux.consecutive_gaps <= 3);
         aux.missing += MS as u64;
         None
     }
@@ -683,6 +903,16 @@ impl Timeline {
             return [None, None];
         }
         [self.take_aux(1), self.take_aux(2)]
+    }
+
+    // The newest track packet: its RTP time in frames.
+    pub fn newest(&self) -> Option<u32> {
+        let mut times = self.sources.iter().filter_map(|s| Some(s.last?.1));
+        let first = times.next()?;
+        Some(times.fold(
+            first,
+            |a, b| if b.wrapping_sub(a) as i32 > 0 { b } else { a },
+        ))
     }
 
     pub fn bus_counters(&self) -> Option<(u64, u64)> {
@@ -796,6 +1026,9 @@ impl Timeline {
                 }
             );
         }
+        if self.repairs.is_some() {
+            eprintln!("repair: rebuilt_packets={}", self.repaired);
+        }
         eprintln!("rx: packets={:?} missing_flow_frames={} late={} invalid={} duplicates={} resets={} leading_partial={} interval_error_us p99={} p999={} max={}",
             self.packets,self.missing,self.late,self.invalid,self.duplicates,self.restarts,self.leading_partial,
             self.jitter.percentile(990),self.jitter.percentile(999),self.jitter.max);
@@ -814,6 +1047,7 @@ impl Timeline {
         self.layout = None;
         self.sources = Default::default();
         self.restart_probe = RestartProbe::default();
+        self.gap_run = [0; 2];
         self.cursor = None;
         self.played = false;
         self.restarts += 1;
@@ -858,15 +1092,25 @@ impl Timeline {
     pub fn insert(&mut self, d: Datagram) {
         let f = d.flow;
         let b = d.bytes;
+        if f == REPAIR_FLOW {
+            self.insert_repair(b, d.arrival);
+            return;
+        }
         if f >= 2 {
             let i = f - 2;
             if let Some(width) = self.aux[i].as_ref().and_then(|a| a.accepts(b)) {
+                let seq = u16::from_be_bytes(b[2..4].try_into().unwrap());
+                let ts = u32::from_be_bytes(b[4..8].try_into().unwrap());
+                let ssrc = u32::from_be_bytes(b[8..12].try_into().unwrap());
+                if self.already_rebuilt(f, seq, ts, ssrc, d.arrival) {
+                    self.duplicates += 1;
+                    return;
+                }
                 let aux = self.aux[i].as_mut().unwrap();
                 aux.insert(b, width);
                 // A packet of this session that arrives behind the cursor is
                 // late, like one of the first two flows. It also reopens the
                 // reorder window, including when the flow always trails.
-                let ts = u32::from_be_bytes(b[4..8].try_into().unwrap());
                 let behind = self.cursor.map(|now| now.wrapping_sub(ts) as usize);
                 if behind.is_some_and(|n| n < 100 * MS) && self.aux_slot_at(i, ts).is_some() {
                     if self.played && behind != Some(0) {
@@ -877,6 +1121,7 @@ impl Timeline {
                         aux.consecutive_gaps = 0;
                     }
                 }
+                self.rebuild(ts, d.arrival);
                 return;
             }
             self.invalid += 1;
@@ -897,6 +1142,13 @@ impl Timeline {
         let seq = u16::from_be_bytes(b[2..4].try_into().unwrap());
         let ts = u32::from_be_bytes(b[4..8].try_into().unwrap());
         let ssrc = u32::from_be_bytes(b[8..12].try_into().unwrap());
+        if self.already_rebuilt(f, seq, ts, ssrc, d.arrival) {
+            // The port works. Keep its place in the stream up to date.
+            self.sources[f].ssrc = Some(ssrc);
+            self.sources[f].last = Some((seq, ts, d.arrival));
+            self.duplicates += 1;
+            return;
+        }
         let count = (b.len() - 12) / (3 * width);
         let diff = ts.wrapping_sub(self.cursor.unwrap_or(ts)) as i32;
         // A new session rotates both SSRCs. A delayed packet on the
@@ -986,6 +1238,7 @@ impl Timeline {
         if !fresh {
             self.duplicates += 1;
         }
+        self.rebuild(ts, d.arrival);
     }
 
     // Iterate the destination window directly. Each supported packet layout
@@ -1024,6 +1277,15 @@ impl Timeline {
     pub fn pop_ms(&mut self, mut consume: impl FnMut(usize, &Frame)) {
         let flows = if self.split { 2 } else { 1 };
         let mut arrived = 0;
+        let mask = self.frames[0].mask;
+        for (flow, run) in self.gap_run[..flows as usize].iter_mut().enumerate() {
+            *run = if mask & (1 << flow) == 0 {
+                run.saturating_add(1)
+            } else {
+                0
+            };
+            self.losses += u64::from((1..=3).contains(run));
+        }
         for (i, slot) in self.frames.drain(..MS).enumerate() {
             arrived += u64::from(slot.mask.count_ones());
             consume(i, &slot.samples);
@@ -1086,9 +1348,315 @@ pub fn inject_at(q: &mut Timeline, flow: usize, bytes: &[u8], arrival: Instant) 
     });
 }
 
+// The payload of one packet of a tick: eight channels of 24-bit noise with
+// both extremes, different on every flow.
+#[cfg(test)]
+pub fn noise(flow: usize, n: u32) -> [u8; 3 * AUX_CH * MS] {
+    let mut x = (n + 1).wrapping_mul(0x9e37_79b9) ^ (flow as u32 + 1).wrapping_mul(0x85eb_ca6b);
+    let mut out = [0; 3 * AUX_CH * MS];
+    for (i, s) in out.chunks_exact_mut(3).enumerate() {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        let value = match i % 97 {
+            0 => 0x80_0000,
+            1 => 0x7f_ffff,
+            2 => 0xff_ffff,
+            3 => 0,
+            _ => x,
+        };
+        s.copy_from_slice(&value.to_be_bytes()[1..]);
+    }
+    out
+}
+
+// Packet `flow` of tick `n` in a native session, or its repair packet.
+#[cfg(test)]
+pub fn noise_packet(flow: usize, n: u32, first_seq: u16, first_ts: u32) -> Vec<u8> {
+    let tags = [
+        0,
+        0x80000000,
+        AUX_TAGS[0],
+        AUX_TAGS[1],
+        AUX_TAGS[2],
+        REPAIR_TAG,
+    ];
+    let pt = if flow == REPAIR_FLOW {
+        PT_REPAIR
+    } else {
+        PT_NATIVE
+    };
+    let mut bytes = vec![0x80, pt | if n == 0 { 128 } else { 0 }];
+    bytes.extend(first_seq.wrapping_add(n as u16).to_be_bytes());
+    bytes.extend(
+        first_ts
+            .wrapping_add(n.wrapping_mul(MS as u32))
+            .to_be_bytes(),
+    );
+    bytes.extend((0x1234_5678u32 ^ tags[flow]).to_be_bytes());
+    if flow < REPAIR_FLOW {
+        bytes.extend(noise(flow, n));
+    } else {
+        bytes.extend([0x1f, 0, 0, 0]);
+        let mut xor = [0; 3 * AUX_CH * MS];
+        for f in 0..REPAIR_FLOW {
+            for (x, b) in xor.iter_mut().zip(noise(f, n)) {
+                *x ^= b;
+            }
+        }
+        bytes.extend(xor);
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn repair_timeline() -> Timeline {
+        use clap::Parser;
+        Timeline::from_args(&Args::parse_from([
+            "driftnet-rx",
+            "--split",
+            "--null",
+            "--buses",
+            "--stereo",
+            "--repair",
+        ]))
+    }
+
+    // Every channel of the front tick, exactly as `noise` sent it.
+    fn pop_exact(q: &mut Timeline, n: u32, what: &str) {
+        assert!(
+            q.complete(MS) && !q.wait_for_aux(),
+            "{what}: tick {n} incomplete"
+        );
+        let want = |flow: usize, i: usize, c: usize| l24(&noise(flow, n)[3 * (i * AUX_CH + c)..]);
+        let upper = q.take_stereo();
+        let buses = q.take_buses();
+        for (flow, frames) in [(2, buses), (3, upper[0]), (4, upper[1])] {
+            let frames = frames.unwrap_or_else(|| panic!("{what}: tick {n} flow {flow}"));
+            for (i, frame) in frames.iter().enumerate() {
+                for (c, &x) in frame.iter().enumerate() {
+                    assert_eq!(x, want(flow, i, c), "{what}: tick {n} flow {flow}");
+                }
+            }
+        }
+        q.pop_ms(|i, frame| {
+            for (c, &x) in frame.iter().enumerate() {
+                assert_eq!(x, want(c / 8, i, c % 8), "{what}: tick {n} channel {c}");
+            }
+        });
+    }
+
+    #[test]
+    fn one_lost_packet_is_rebuilt_exactly_on_every_flow_in_any_order() {
+        let orders = [[2, 3, 4, 0, 1, 5], [5, 1, 0, 4, 3, 2], [0, 5, 2, 1, 4, 3]];
+        for (seq, ts) in [(0, 0), (0xfffe, 0u32.wrapping_sub(3 * MS as u32))] {
+            for order in orders {
+                for lost in 0..REPAIR_FLOW {
+                    let what = format!("{order:?} without {lost} from {seq}");
+                    let mut q = repair_timeline();
+                    for n in 0..8 {
+                        for flow in order {
+                            if !(flow == lost && n % 3 != 0) {
+                                inject(&mut q, flow, &noise_packet(flow, n, seq, ts));
+                            }
+                        }
+                    }
+                    for n in 0..8 {
+                        pop_exact(&mut q, n, &what);
+                    }
+                    assert_eq!(q.repaired, 5, "{what}");
+                    assert_eq!((q.missing, q.late, q.invalid, q.restarts), (0, 0, 0, 0));
+                    assert_eq!(q.bus_counters(), Some((8, 0)), "{what}");
+                    assert_eq!(q.stereo_counters(), Some((16, 0)), "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_original_after_its_repair_is_a_duplicate_not_a_late_packet() {
+        for lost in 0..REPAIR_FLOW {
+            for played in [false, true] {
+                let mut q = repair_timeline();
+                for n in 0..3 {
+                    for flow in (0..FLOWS).filter(|&f| f != lost || n != 1) {
+                        inject(&mut q, flow, &noise_packet(flow, n, 7, 99));
+                    }
+                }
+                if played {
+                    for n in 0..3 {
+                        pop_exact(&mut q, n, "played");
+                    }
+                }
+                // Overtaken by the repair packet, or really late, and a copy.
+                let now = Instant::now() + Duration::from_millis(if played { 5 } else { 0 });
+                for _ in 0..2 {
+                    inject_at(&mut q, lost, &noise_packet(lost, 1, 7, 99), now);
+                    inject(&mut q, REPAIR_FLOW, &noise_packet(REPAIR_FLOW, 1, 7, 99));
+                }
+                let repaired = u64::from(played);
+                assert_eq!(
+                    (q.repaired, q.late, q.duplicates),
+                    (repaired, 0, 2),
+                    "{lost} {played}"
+                );
+                if !played {
+                    for n in 0..3 {
+                        pop_exact(&mut q, n, "queued");
+                    }
+                }
+                // The stream goes on from there on every port.
+                for flow in 0..FLOWS {
+                    inject(&mut q, flow, &noise_packet(flow, 3, 7, 99));
+                }
+                pop_exact(&mut q, 3, "next");
+                assert_eq!(
+                    (q.repaired, q.late, q.restarts),
+                    (repaired, 0, 0),
+                    "{lost} {played}"
+                );
+            }
+        }
+    }
+
+    // Packet `flow` of tick `n` in session `s`, each with its own samples.
+    fn session_packet(s: u32, flow: usize, n: u32) -> Vec<u8> {
+        let mut p = noise_packet(flow, n + s * 100_000, 0, 0);
+        p[1] = (p[1] & 0x7f) | if n == 0 { 128 } else { 0 };
+        p[2..4].copy_from_slice(&(n as u16).to_be_bytes());
+        p[4..8].copy_from_slice(&(n * MS as u32).to_be_bytes());
+        p[11] ^= s as u8 + 1;
+        p
+    }
+
+    // A rebuilt packet's original can turn up in the next session. It must
+    // not take its port back to the old one.
+    #[test]
+    fn a_rebuilt_packet_from_the_last_session_does_not_cost_the_port() {
+        for lost in 0..2 {
+            for case in ["before the start packet", "start packet lost", "after it"] {
+                let mut q = repair_timeline();
+                let begin = Instant::now();
+                let put = |q: &mut Timeline, s: u32, f: usize, n: u32, us: u64| {
+                    let at = begin + Duration::from_micros(us);
+                    inject_at(q, f, &session_packet(s, f, n), at);
+                };
+                for n in 0..20 {
+                    for f in [2, 3, 4, 0, 1, 5] {
+                        if f != lost || n != 19 {
+                            put(&mut q, 0, f, n, u64::from(n) * 1000);
+                        }
+                    }
+                }
+                while q.depth() >= MS {
+                    q.take_stereo();
+                    q.take_buses();
+                    q.pop_ms(|_, _| ());
+                }
+                assert_eq!(q.repaired, 1);
+                for f in [2, 3, 4, 1 - lost] {
+                    put(&mut q, 1, f, 0, 22_000);
+                }
+                if case == "after it" {
+                    put(&mut q, 1, lost, 0, 22_050);
+                }
+                put(&mut q, 0, lost, 19, 22_100);
+                if case == "before the start packet" {
+                    put(&mut q, 1, lost, 0, 22_200);
+                }
+                put(&mut q, 1, 5, 0, 22_300);
+                let mut silent = 0;
+                for n in 1..1000 {
+                    for f in [2, 3, 4, 0, 1, 5] {
+                        put(
+                            &mut q,
+                            1,
+                            f,
+                            n,
+                            22_000 + u64::from(n) * 1000 + f as u64 * 10,
+                        );
+                    }
+                    while q.depth() >= 8 * MS || q.complete(MS) && !q.wait_for_aux() {
+                        silent += q.take_stereo().iter().filter(|f| f.is_none()).count();
+                        silent += usize::from(q.take_buses().is_none());
+                        silent += usize::from(!q.complete(MS));
+                        q.pop_ms(|_, _| ());
+                    }
+                }
+                let what = format!("port {lost}, {case}");
+                assert_eq!((silent, q.restarts, q.missing), (0, 1, 0), "{what}");
+                assert!(q.repaired <= 2, "{what}: {} repaired", q.repaired);
+            }
+        }
+    }
+
+    #[test]
+    fn a_repair_packet_never_invents_audio() {
+        let send = |q: &mut Timeline, lost: &[usize], bad: &dyn Fn(&mut Vec<u8>)| {
+            for n in 0..2 {
+                for flow in (0..FLOWS).filter(|f| n != 1 || !lost.contains(f)) {
+                    let mut packet = noise_packet(flow, n, 0, 0);
+                    if flow == REPAIR_FLOW && n == 1 {
+                        bad(&mut packet);
+                    }
+                    inject(q, flow, &packet);
+                }
+            }
+            pop_exact(q, 0, "before");
+        };
+        // Two losses in one tick are more than one packet can repair.
+        for lost in [[0, 1], [0, 3], [1, 2], [3, 4]] {
+            let mut q = repair_timeline();
+            send(&mut q, &lost, &|_| ());
+            assert_eq!(q.repaired, 0, "{lost:?}");
+        }
+        // Without the repair packet nothing changes.
+        let mut q = repair_timeline();
+        send(&mut q, &[3, REPAIR_FLOW], &|_| ());
+        assert_eq!((q.repaired, q.awaited()), (0, 1 << 3 | 1 << REPAIR_FLOW));
+        // Nor with one from another session, tick or format, or one that
+        // does not cover the lost flow.
+        type Change = fn(&mut Vec<u8>);
+        let changes: [Change; 7] = [
+            |p| p[8] ^= 1,
+            |p| p[3] ^= 1,
+            |p| p[7] ^= 48,
+            |p| p[1] = PT_NATIVE,
+            |p| p.truncate(REPAIR_SIZE - 3),
+            |p| p[12] = 0x17,
+            |p| p[12] = 0xff,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut q = repair_timeline();
+            send(&mut q, &[3], change);
+            assert_eq!(q.repaired, 0, "change {i}");
+        }
+        // A tick that has played stays as it was.
+        let mut q = repair_timeline();
+        send(&mut q, &[3, REPAIR_FLOW], &|_| ());
+        assert_eq!(q.take_stereo()[0], None);
+        q.take_buses();
+        q.pop_ms(|_, _| ());
+        inject(&mut q, REPAIR_FLOW, &noise_packet(REPAIR_FLOW, 1, 0, 0));
+        assert_eq!((q.repaired, q.depth()), (0, 0));
+        // A sender without buses covers four flows.
+        let mut q = repair_timeline();
+        for flow in [3, 0, 1] {
+            inject(&mut q, flow, &noise_packet(flow, 0, 0, 0));
+        }
+        let mut packet = noise_packet(REPAIR_FLOW, 0, 0, 0);
+        packet[12] = 0x1b;
+        for (x, b) in packet[REPAIR_HEADER..].iter_mut().zip(noise(2, 0)) {
+            *x ^= b;
+        }
+        inject(&mut q, REPAIR_FLOW, &packet);
+        assert_eq!(q.repaired, 1);
+        let frames = q.take_stereo()[1].unwrap();
+        assert_eq!(frames[5][6], l24(&noise(4, 0)[3 * (5 * 8 + 6)..]));
+    }
     fn send(q: &mut Timeline, flow: usize, ssrc: u32, seq: u16, ts: u32, level: u8) {
         send_at(q, flow, ssrc, seq, ts, level, Instant::now());
     }
@@ -1121,7 +1689,7 @@ mod tests {
     #[test]
     fn bus_must_match_track_source_sequence_and_time_even_when_lower_port_is_missing() {
         use clap::Parser;
-        let args = Args::parse_from(["spante-rx", "--null", "--split", "--buses"]);
+        let args = Args::parse_from(["driftnet-rx", "--null", "--split", "--buses"]);
         for track_port in 0..2 {
             let mut q = Timeline::from_args(&args);
             let mut b = [0; 12 + MS * BUS_CH * 3];
@@ -1583,7 +2151,7 @@ mod tests {
         stereo_packet(&mut q, 0, 0);
         assert_eq!((q.invalid, q.depth()), (1, 0));
 
-        let args = Args::parse_from(["spante-rx", "--null", "--split", "--buses", "--stereo"]);
+        let args = Args::parse_from(["driftnet-rx", "--null", "--split", "--buses", "--stereo"]);
         let mut q = Timeline::from_args(&args);
         stereo_packet(&mut q, 0, 0);
         assert!(q.stereo_layout());

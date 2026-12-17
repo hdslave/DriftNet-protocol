@@ -1,4 +1,4 @@
-# SPante wire protocol v0
+# DriftNet wire protocol v0
 
 For DriftOS and DriftNet, use the [two-stream protocol](link.md).
 This page describes the original single-stream test format.
@@ -33,7 +33,7 @@ standard receivers without changing the audio packing.
 
 - `V=2`, `P=0`, `X=0`, `CC=0`. `M` (marker) SHOULD be set on the first packet
   after a stream start/restart, else 0.
-- `PT=96` (dynamic; the value carries no meaning in v0 beyond "SPante audio").
+- `PT=96` (dynamic; the value carries no meaning in v0 beyond "DriftNet audio").
 - `sequence number`: increments by 1 per packet, for loss detection.
 - `timestamp`: sample count of the first frame in the packet on the sender's
   audio clock (48 kHz). Wraps mod 2^32; receivers MUST compare with wrapping

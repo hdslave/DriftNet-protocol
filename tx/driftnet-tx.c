@@ -1,7 +1,9 @@
-// spante-tx: 16ch test tones for v0 or the paired DriftOS flows, optionally
+// driftnet-tx: 16ch test tones for v0 or the paired DriftOS flows, optionally
 // with stereo buses (-B) and the stereo layout (-S): 16 tracks as true L/R
 // pairs on four flows (payload type 97) and the dry input on the bus flow.
 // -N sends the same layout at 44.1 kHz (payload type 98), like DriftOS.
+// -Z n leaves all but the first n source channels silent.
+// -P adds a repair packet to each tick, -X n drops one packet every n ticks.
 // Sends RTP+L24 multicast, paced in real time, and writes the transmitted
 // int32LE frames to a reference file for the bit-exact proof gate.
 // MIT OR Apache-2.0. See LICENSE-MIT, LICENSE-APACHE.
@@ -79,7 +81,8 @@ int main(int argc, char **argv) {
   int port = 0, secs = 20, fpp = 24, ttl = 1, opt;
   int port_set = 0;
   int split = 0, periodic = 0, gap = 0, bus_gap = 0, buses = 0, stereo = 0, upper_gap = 0;
-  while ((opt = getopt(argc, argv, "BRGHSKNsg:p:d:f:t:r:")) != -1) {
+  int repair = 0, drop = 0, loud = MAX_CH;
+  while ((opt = getopt(argc, argv, "BRGHSKNPX:Z:sg:p:d:f:t:r:")) != -1) {
     switch (opt) {
     case 'S':
       stereo = 1;
@@ -87,6 +90,15 @@ int main(int argc, char **argv) {
     case 'N':
       stereo = 1;
       RATE = 44100;
+      break;
+    case 'P':
+      repair = 1;
+      break;
+    case 'X':
+      drop = atoi(optarg);
+      break;
+    case 'Z':
+      loud = atoi(optarg);
       break;
     case 'K':
       upper_gap = 1;
@@ -126,7 +138,7 @@ int main(int argc, char **argv) {
       refpath = optarg;
       break;
     default:
-      fprintf(stderr, "usage: spante-tx [-R] [-G] [-s [-B [-H] [-S|-N [-K]]]] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
+      fprintf(stderr, "usage: driftnet-tx [-R] [-G] [-s [-B [-H] [-S|-N [-K] [-P] [-X ticks]]]] [-Z channels] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
       return 1;
     }
   }
@@ -153,6 +165,10 @@ int main(int argc, char **argv) {
     fprintf(stderr, "-S and -N need -s -B\n");
     return 1;
   }
+  if ((repair || drop) && (!stereo || gap || bus_gap || upper_gap || drop < 0)) {
+    fprintf(stderr, "-P and -X need -S or -N without another gap\n");
+    return 1;
+  }
   if (upper_gap && (!stereo || refpath || gap)) {
     fprintf(stderr, "-K needs -S without -G or a reference file\n");
     return 1;
@@ -166,7 +182,7 @@ int main(int argc, char **argv) {
     fpp = 48;
   if (!port_set)
     port = split ? 5004 : 16160;
-  if (port < 1 || port > 65535 - 2 * (split + buses + 2 * stereo) || secs < 1 || secs > 36000 ||
+  if (port < 1 || port > 65535 - 2 * (split + buses + 2 * stereo + repair) || secs < 1 || secs > 36000 ||
       fpp < 1 || fpp > 256 || ttl < 0 || ttl > 255) {
     fprintf(stderr, "invalid port, duration, packet size or ttl\n");
     return 1;
@@ -207,6 +223,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "frames/pkt too large\n");
     return 1;
   }
+  uint8_t fix[16 + 48 * FLOW_CH * 3]; /* repair: covered flows, XOR of their payloads */
   uint16_t seq = 0;
   uint32_t ssrc = (uint32_t)rand() ^ (uint32_t)getpid() ^ (uint32_t)now_ns();
   double phase[MAX_CH] = {0};
@@ -265,7 +282,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < n; i++) {
       for (int c = 0; c < channels; c++) {
         phase[c] += step[c];
-        frame[c] = (int32_t)(sin(phase[c]) * 0.8 * 2147483647.0) & ~0xFF;
+        frame[c] = c < loud ? (int32_t)(sin(phase[c]) * 0.8 * 2147483647.0) & ~0xFF : 0;
       }
       if (stereo) {
         /* Eight channels (four L/R tracks) per flow: 5004, 5006, then the
@@ -289,6 +306,20 @@ int main(int argc, char **argv) {
         return 1;
       }
     }
+    if (repair) {
+      const uint8_t *all[5] = {pkt, upper, bus, side[0], side[1]};
+      memcpy(fix, pkt, 12);
+      fix[1] = (uint8_t)((pkt[1] & 0x80) | 99);
+      fix[8] ^= 0x60;
+      memset(fix + 12, 0, sizeof(fix) - 12);
+      fix[12] = 0x1f;
+      for (int f = 0; f < 5; f++)
+        for (size_t i = 12; i < o; i++)
+          fix[i + 4] ^= all[f][i];
+    }
+    /* The flow this tick loses: 0-4 by port, 5 the repair packet. */
+    int lose = drop && npkt % drop == drop - 1 ? (int)(npkt / drop % (5 + repair)) : -1;
+    skipped += lose >= 0;
     const uint64_t deadline = t0 + (uint64_t)npkt * interval;
     sleep_until(deadline);
     const uint64_t first = now_ns();
@@ -298,7 +329,7 @@ int main(int argc, char **argv) {
       max_late = first - deadline;
     if (bus_gap && sent_frames >= 4 * RATE && sent_frames < 13 * RATE) {
       skipped++;
-    } else if (buses) {
+    } else if (buses && lose != 2) {
       dst.sin_port = htons((uint16_t)(port + 4));
       if (sendto(fd, bus, extra, 0, (struct sockaddr *)&dst, sizeof(dst)) < 0) {
         perror("sendto bus");
@@ -310,6 +341,8 @@ int main(int argc, char **argv) {
       skipped += 2;
     } else if (stereo) {
       for (int h = 0; h < 2; h++) {
+        if (lose == 3 + h)
+          continue;
         dst.sin_port = htons((uint16_t)(port + 6 + 2 * h));
         if (sendto(fd, side[h], sides[h], 0, (struct sockaddr *)&dst, sizeof(dst)) < 0) {
           perror("sendto tracks 9-16");
@@ -318,7 +351,7 @@ int main(int argc, char **argv) {
       }
     }
     dst.sin_port = htons((uint16_t)port);
-    ssize_t w = sendto(fd, pkt, o, 0, (struct sockaddr *)&dst, sizeof(dst));
+    ssize_t w = lose == 0 ? 0 : sendto(fd, pkt, o, 0, (struct sockaddr *)&dst, sizeof(dst));
     if (w >= 0 && split) {
       /* Match the two DriftOS send slots without accumulating sleep error. */
       const uint64_t trailing = deadline + interval / 2;
@@ -332,8 +365,12 @@ int main(int argc, char **argv) {
       /* Suppress tracks 9–16 from second 4 to 13 for recovery tests. */
       if (gap && sent_frames >= 4 * RATE && sent_frames < 13 * RATE)
         skipped++;
-      else
+      else if (lose != 1)
         w = sendto(fd, upper, hi, 0, (struct sockaddr *)&dst, sizeof(dst));
+    }
+    if (w >= 0 && repair && lose != 5) {
+      dst.sin_port = htons((uint16_t)(port + 10));
+      w = sendto(fd, fix, sizeof(fix), 0, (struct sockaddr *)&dst, sizeof(dst));
     }
     if (w < 0) {
       perror("sendto");
@@ -348,6 +385,6 @@ int main(int argc, char **argv) {
     return 1;
   }
   fprintf(stderr, "tx: worst scheduled send %llu us late\n", (unsigned long long)(max_late / 1000));
-  fprintf(stderr, "tx: %ld packets, %ld frames, %ld late\n", npkt * (1 + split + buses + 2 * stereo) - skipped, sent_frames, late);
+  fprintf(stderr, "tx: %ld packets, %ld frames, %ld late\n", npkt * (1 + split + buses + 2 * stereo + repair) - skipped, sent_frames, late);
   return 0;
 }

@@ -1,6 +1,6 @@
 .git
 **/target
 **/out
-tx/spante-tx
+tx/driftnet-tx
 **/*.raw
 **/*.log

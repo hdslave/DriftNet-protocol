@@ -9,7 +9,7 @@ ARG BUILD_FLAGS=--release
 ARG BUILD_TYPE=release
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/build/target \
     mkdir -p /out && cargo build --locked $BUILD_FLAGS --manifest-path rx/Cargo.toml && \
-    cp target/$BUILD_TYPE/spante-rx /out/
+    cp target/$BUILD_TYPE/driftnet-rx /out/
 
 FROM alpine:3.23
-COPY --from=builder /out/spante-rx /usr/local/bin/spante-rx
+COPY --from=builder /out/driftnet-rx /usr/local/bin/driftnet-rx

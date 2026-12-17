@@ -1,6 +1,6 @@
-# Measuring the SPante link
+# Measuring the DriftNet link
 
-[DriftOS](https://github.com/hdslave/DriftOS) sends SPante audio from the SP-16.
+[DriftOS](https://github.com/hdslave/DriftOS) sends DriftNet audio from the SP-16.
 [DriftNet](https://github.com/hdslave/DriftNet) receives the streams on
 the Mac and routes the tracks to the DriftNet SP-16 device.
 
@@ -18,15 +18,22 @@ identifiers below are 16 lowercase hex digits.
 
 | Message | Direction and action |
 | --- | --- |
-| `SPANTE1 SP16 id` | The available unit broadcasts once per second. |
-| `SPANTE1 SELECT id` | The Mac requests this unit after opening the required media ports and starting the device callback. |
-| `SPANTE1 OFFER id key` | The unit reserves the peer for two seconds and sends its random challenge. |
-| `SPANTE1 BUSY id` | Another peer holds the reservation or stream. |
-| `SPANTE1 BUSES key` | The Mac requests the third flow before PLAY and on renewal. This optional message cannot start or renew a lease. |
-| `SPANTE1 STEREO key` | The Mac requests the stereo layout: true L/R tracks, and with BUSES the dry input on the bus flow. Same timing and limits as BUSES. |
-| `SPANTE1 NATIVE key` | The Mac accepts the stereo layout at the engine's own 44.1 kHz. Sent with STEREO, which an older sender goes by. |
-| `SPANTE1 PLAY key` | The Mac confirms, then renews about once per second. Each PLAY holds the stream for four seconds, so a late renewal does not interrupt it. The unit streams to the validated peer. |
-| `SPANTE1 STOP key` | The Mac releases the stream. Four seconds without renewal also release it. |
+| `DRIFTNET1 SP16 id` | The available unit broadcasts once per second. |
+| `DRIFTNET1 SELECT id` | The Mac requests this unit after opening the required media ports and starting the device callback. |
+| `DRIFTNET1 OFFER id key` | The unit reserves the peer for two seconds and sends its random challenge. |
+| `DRIFTNET1 BUSY id` | Another peer holds the reservation or stream. |
+| `DRIFTNET1 BUSES key` | The Mac requests the third flow before PLAY and on renewal. This optional message cannot start or renew a lease. |
+| `DRIFTNET1 STEREO key` | The Mac requests the stereo layout: true L/R tracks, and with BUSES the dry input on the bus flow. Same timing and limits as BUSES. |
+| `DRIFTNET1 NATIVE key` | The Mac accepts the stereo layout at the engine's own 44.1 kHz. Sent with STEREO, which an older sender goes by. |
+| `DRIFTNET1 REPAIR key` | The Mac asks for a repair packet with every tick. Only for the native stereo layout. Same timing and limits as BUSES. |
+| `DRIFTNET1 PLAY key` | The Mac confirms, then renews about once per second. Each PLAY holds the stream for four seconds, so a late renewal does not interrupt it. The unit streams to the validated peer. |
+| `DRIFTNET1 STOP key` | The Mac releases the stream. Four seconds without renewal also release it. |
+
+DriftNet 0.5.1 and the DriftOS builds after it use the word `DRIFTNET1`.
+Earlier releases used another word. A current SP-16 broadcasts its
+announcement under both, and a current Mac answers a unit in the word the unit
+used, so current and earlier versions still find each other. No other part of
+the protocol changed with the word.
 
 The app passes `--source` to the receiver so only the selected address can
 prime a flow or update its timeline. The unit pauses announcements
@@ -102,6 +109,7 @@ The payload type marks the layout and rate, and each value keeps its meaning:
 | 96 | Mono at 48 kHz: tracks 1–8 on 5004 and 9–16 on 5006, plus the optional six-channel bus flow on 5008 | PLAY; BUSES adds 5008 |
 | 97 | Stereo at 48 kHz: the channels and ports in the table above, in that order | STEREO; BUSES adds 5008 |
 | 98 | Stereo at 44.1 kHz, the engine's own samples: the same channels, ports and packet size | NATIVE; BUSES adds 5008 |
+| 99 | Repair packet on 5014 for a PT 98 tick, described below | REPAIR |
 
 A different arrangement of channels, ports, rate or packet size never
 reuses these values. It gets a new payload type and its own request word, so in
@@ -117,7 +125,7 @@ and a six-channel bus. A stereo receiver plays their tracks the same on
 both sides of each pair, leaves the input silent and waits for no other flow.
 
 DriftOS **Stereo Tracks → Auto** selects the stereo layout when the Mac sends
-`SPANTE1 STEREO key`, at the native rate if it also sends `SPANTE1 NATIVE key`.
+`DRIFTNET1 STEREO key`, at the native rate if it also sends `DRIFTNET1 NATIVE key`.
 Manual routes require **On** and use the native rate. Relative to the lower
 track SSRC, the 5010 and 5012 SSRCs flip bit 29 and bits 31 and 29.
 Sequence numbers and timestamps match the other flows. The sender transmits
@@ -129,6 +137,31 @@ tracks proceed without them until a matching packet returns. A lost packet
 silences only its four tracks for that millisecond. The receiver reports
 `missing_frames` for 5010 and 5012. A lost 5004 or 5006 packet silences its
 four tracks, as before.
+
+### Repair packets
+
+On a real SP-16 a single packet went missing now and then, up to ten in ten
+minutes, with every other packet of the same tick intact. Each one cost
+1.1 ms of four tracks. With `DRIFTNET1 REPAIR key` the sender adds one packet
+per tick on 5014, after the others. Any one lost packet of the tick is then
+rebuilt bit for bit, as soon as the rest has arrived.
+
+| Bytes | Content |
+| --- | --- |
+| 0–11 | RTP header: PT 99, the tick's marker, sequence number and timestamp, SSRC = the lower track SSRC with bits 30 and 29 flipped |
+| 12 | The flows covered, bit *f* for UDP 5004 + 2*f* |
+| 13–15 | Zero |
+| 16–1167 | The XOR of the covered flows' 1152-byte payloads |
+
+Nothing waits for a repair packet. A complete tick plays at once, and a
+missing packet is waited for within the reserve as before, so the repair only
+has to arrive in that time. Two losses in one tick, or a lost repair packet,
+leave the stream as it was without repair. An original that arrives after it
+was rebuilt counts as a duplicate, not as late. The receiver needs `--repair`,
+reports `rebuilt_packets`, and works without the packets if 5014 is taken. The
+sixth packet brings the link to about 54 Mbit/s on the wire and a tick to 0.59 ms at
+100 Mbit/s. The test sender adds it with `-P`; `-X n` drops one packet every
+*n* ticks, each flow in turn.
 
 The CLI uses `--split --buses --stereo` for 40 channels: track *n* on
 channels 2*n*−1 and 2*n*, then master, FX return, headphones and the dry
@@ -204,8 +237,9 @@ The partial file is retained.
 A missing bus packet can use the existing reorder window. Only the six
 (eight with `--stereo`) bus channels are zero-filled if it misses playback. After three consecutive
 misses, complete track pairs proceed immediately until a matching bus
-packet returns. M4 snapshots with `--stereo` add 40 peaks and, after the
-bus counters, packets and missing frames on 5010 and 5012.
+packet returns. M6 snapshots with `--stereo` add 40 peaks and, after the
+bus counters, packets and missing frames on 5010 and 5012, the number of
+rebuilt packets and how often the source stood still.
 M3 meter snapshots include 22 peaks, the adaptive reserve
 (0 for fixed), accepted bus packets and bus gap frames. The original
 16-channel M1/M2 reports are unchanged.

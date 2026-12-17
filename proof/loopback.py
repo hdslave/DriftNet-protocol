@@ -18,6 +18,8 @@ parser.add_argument("--v0", action="store_true")
 parser.add_argument("--buses", action="store_true", help="add the six-channel bus flow (22 channels)")
 parser.add_argument("--native", action="store_true", help="as --stereo, at the SP-16's own 44.1 kHz")
 parser.add_argument("--stereo", action="store_true", help="16 true stereo tracks, buses and the dry input (40 channels)")
+parser.add_argument("--repair", action="store_true", help="with --stereo or --native, send and use repair packets")
+parser.add_argument("--drop", type=int, default=0, metavar="TICKS", help="with them, lose one packet every TICKS ticks")
 args = parser.parse_args()
 args.stereo |= args.native
 base = root / "proof/out"
@@ -30,9 +32,9 @@ for ms in args.latencies:
     ready = run / "ready"
     capture = run / "cap.raw"
     ref = run / "ref.raw"
-    cmd = [root / "rx/target/release/spante-rx", "--group", "127.0.0.1",
+    cmd = [root / "rx/target/release/driftnet-rx", "--group", "127.0.0.1",
            "--port", port, "--latency-ms", str(ms), "--seconds", str(args.seconds + int(args.file))]
-    tx = [root / "tx/spante-tx", "-g", "127.0.0.1", "-p", port,
+    tx = [root / "tx/driftnet-tx", "-g", "127.0.0.1", "-p", port,
           "-d", str(args.seconds + int(not args.file))]
     if not args.v0:
         cmd += ["--split"]
@@ -43,13 +45,18 @@ for ms in args.latencies:
     if args.stereo:
         cmd += ["--stereo"]
         tx += ["-N" if args.native else "-S"]
+        if args.repair:
+            cmd += ["--repair"]
+            tx += ["-P"]
+        if args.drop:
+            tx += ["-X", str(args.drop)]
     if args.file:
         cmd += ["-o", capture]
         tx += ["-r", ref]
     else:
         cmd += ["--live", "--silent"] if args.coreaudio else ["--null"]
     with (run / "rx.log").open("w") as log, (run / "tx.log").open("w") as txlog:
-        with subprocess.Popen(cmd, stderr=log, env=dict(os.environ, SPANTE_READY_FILE=str(ready))) as rx:
+        with subprocess.Popen(cmd, stderr=log, env=dict(os.environ, DRIFTNET_READY_FILE=str(ready))) as rx:
             deadline = time.monotonic() + 5
             while not ready.exists() and time.monotonic() < deadline and rx.poll() is None:
                 time.sleep(0.002)

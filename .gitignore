@@ -6,4 +6,4 @@ target/
 *.log
 .DS_Store
 
-/tx/spante-tx
+/tx/driftnet-tx

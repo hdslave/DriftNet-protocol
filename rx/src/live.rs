@@ -14,10 +14,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+// Taps of the converter's filter.
+const SINC: usize = 64;
+
 #[derive(Default)]
 struct Stats {
     frames: AtomicUsize,
     under: AtomicUsize,
+    // The fewest frames a callback left queued since the worker last looked.
+    low: AtomicUsize,
     quantum: AtomicUsize,
     prime: AtomicUsize,
     generation: AtomicUsize,
@@ -123,7 +128,8 @@ impl<const N: usize> Output<N> {
         // Prime at a sample boundary, even on a large device period.
         // Right-align the first available audio and keep the requested
         // reserve. Never discard a leading transient to shorten startup.
-        let requested = if self.playing {
+        let primed = self.playing;
+        let requested = if primed {
             frames
         } else {
             let prime = self.stats.prime.load(Ordering::Relaxed);
@@ -184,6 +190,8 @@ impl<const N: usize> Output<N> {
         if got < requested {
             self.stats.under.fetch_add(1, Ordering::Release);
             self.playing = false;
+        } else if primed {
+            self.stats.low.fetch_min(available - got, Ordering::Relaxed);
         }
         self.stats.frames.fetch_add(got, Ordering::Relaxed);
     }
@@ -226,6 +234,8 @@ impl<const N: usize> Output<N> {
 // One snapshot per 50 ms. Only the reporter formats text or writes to
 // the GUI pipe. If the GUI is slow, keep the peaks until the next free slot.
 struct Snapshot<const N: usize> {
+    repaired: u64,
+    pauses: u64,
     buses: Option<(u64, u64)>,
     sides: Option<(u64, u64)>,
     counters: [u64; 11],
@@ -241,7 +251,7 @@ fn meters<const N: usize>() -> Producer<Snapshot<N>> {
         loop {
             if let Ok(m) = rx.pop() {
                 let mut line = String::from(if m.sides.is_some() {
-                    "M4"
+                    "M6"
                 } else if m.buses.is_some() {
                     "M3"
                 } else if m.reserve_ms.is_some() {
@@ -263,7 +273,11 @@ fn meters<const N: usize>() -> Producer<Snapshot<N>> {
                         m.reserve_ms.unwrap_or(0)
                     );
                     if let Some((received, missing)) = m.sides {
-                        let _ = write!(&mut line, " {received} {missing}");
+                        let _ = write!(
+                            &mut line,
+                            " {received} {missing} {} {}",
+                            m.repaired, m.pauses
+                        );
                     }
                 } else if let Some(ms) = m.reserve_ms {
                     let _ = write!(&mut line, " {ms}");
@@ -281,14 +295,136 @@ fn meters<const N: usize>() -> Producer<Snapshot<N>> {
     tx
 }
 
+// Tells a source that stood still from a network that was late. After a delay
+// on the way, the packets catch up with the clock. When the sampler itself
+// stops making audio for a moment, everything after it stays behind by that
+// much for good, and no reserve could have covered it: the audio never was.
+#[derive(Default)]
+struct SourceWatch {
+    session: u64,
+    last: Option<u32>,
+    media: i64,
+    // The least lag of each of the last two seconds' tenths, newest first.
+    floors: [Option<i64>; 20],
+    current: Option<i64>,
+    heard: u32,
+    since_us: u64,
+    rounds: u64,
+    pauses: u64,
+}
+
+impl SourceWatch {
+    const SHIFT_US: i64 = 1500; // more than any clock drifts in two seconds
+
+    // True when the source has just been found to have stood still.
+    fn observe(&mut self, newest: Option<u32>, rate: u32, session: u64, now_us: u64) -> bool {
+        if self.session != session || newest.is_none() {
+            *self = Self {
+                session,
+                rounds: self.rounds,
+                pauses: self.pauses,
+                ..Self::default()
+            };
+        }
+        let (Some(ts), before) = (newest, self.last) else {
+            return false;
+        };
+        if before == Some(ts) {
+            return false;
+        }
+        self.media += i64::from(ts.wrapping_sub(before.unwrap_or(ts)) as i32);
+        self.last = Some(ts);
+        let lag = now_us as i64 - self.media * 1_000_000 / i64::from(rate);
+        if self.heard == 0 {
+            self.since_us = now_us;
+        }
+        self.heard += 1;
+        self.current = Some(self.current.map_or(lag, |c| c.min(lag)));
+        if now_us < self.since_us + 100_000 || self.heard < 20 {
+            return false;
+        }
+        let floor = self.current.take();
+        let usual = self.floors.iter().flatten().min().copied();
+        self.heard = 0;
+        self.rounds += 1;
+        let paused = floor
+            .zip(usual)
+            .is_some_and(|(now, usual)| now > usual + Self::SHIFT_US);
+        if paused {
+            self.pauses += 1;
+            self.floors = [None; 20];
+        }
+        self.floors.rotate_right(1);
+        self.floors[0] = floor;
+        paused
+    }
+}
+
 struct AdaptiveReserve {
     max_ms: usize,
     late: u64,
     under: usize,
-    // An underrun not yet known to be an interruption: when it was seen and
-    // the packets and restarts until then.
-    unexplained: Option<(u64, u64, u64)>,
+    // An underrun not yet known to be an interruption: when it was seen, the
+    // packets and restarts until then, and the watch's rounds and pauses.
+    unexplained: Option<(u64, u64, u64, u64, u64)>,
+    // The same for a callback that nearly ran dry.
+    near: Option<(u64, u64, u64, u64, u64)>,
+    lost: u64,
+    // No near misses before this: a loss or a new device buffer explains them.
+    quiet_us: u64,
+    quantum: usize,
+    changed_us: u64,
     next_increase_us: u64,
+}
+
+// Which channels the converter can leave out. Once its whole history of a
+// channel is zero, zeros in give exactly zeros out. Most sessions have
+// channels like that, and converting is nearly all of the receiver's work.
+struct Silence<const N: usize> {
+    // Packets of zeros in a row, up to HISTORY.
+    quiet: [u8; N],
+    active: [bool; N],
+    #[cfg(test)]
+    off: bool,
+}
+
+impl<const N: usize> Silence<N> {
+    // The converter keeps two filter lengths and one packet.
+    const HISTORY: u8 = (2 * SINC + MS).div_ceil(MS) as u8;
+
+    fn new() -> Self {
+        Self {
+            quiet: [0; N],
+            active: [true; N],
+            #[cfg(test)]
+            off: false,
+        }
+    }
+
+    // After the converter's reset.
+    fn restart(&mut self) {
+        self.quiet = [0; N];
+        self.active = [true; N];
+    }
+
+    fn update(&mut self, input: &[[f32; MS]; N], output: &mut [Vec<f32>]) -> &[bool] {
+        #[cfg(test)]
+        if self.off {
+            return &self.active;
+        }
+        for (c, plane) in input.iter().enumerate() {
+            if plane.iter().any(|&x| x != 0.0) {
+                self.quiet[c] = 0;
+                self.active[c] = true;
+            } else if self.quiet[c] < Self::HISTORY {
+                self.quiet[c] += 1;
+            } else if self.active[c] {
+                self.active[c] = false;
+                output[c].fill(0.0);
+            }
+        }
+        &self.active
+    }
 }
 
 struct Worker<const N: usize = CH> {
@@ -302,8 +438,10 @@ struct Worker<const N: usize = CH> {
     native: bool,
     input: [[f32; MS]; N],
     output: Vec<Vec<f32>>,
+    silence: Silence<N>,
     prime: usize,
     adaptive: Option<AdaptiveReserve>,
+    watch: SourceWatch,
     rate: u32,
     device_ms: usize,
     reserve_ms: usize,
@@ -331,7 +469,7 @@ impl<const N: usize> Worker<N> {
         // it lets through come from content above 19 kHz and land higher.
         let converter = |input: u32, f_cutoff: f32| {
             let params = SincInterpolationParameters {
-                sinc_len: 64,
+                sinc_len: SINC,
                 f_cutoff,
                 oversampling_factor: 256,
                 interpolation: SincInterpolationType::Linear,
@@ -360,15 +498,22 @@ impl<const N: usize> Worker<N> {
             late: 0,
             under: 0,
             unexplained: None,
+            near: None,
+            lost: 0,
+            quiet_us: 0,
+            quantum: 0,
+            changed_us: 0,
             next_increase_us: 0,
         });
-        // Fit the largest requested reserve and two maximum device periods.
+        // Fit the largest requested reserve and two of the largest device
+        // periods: another program can set up to 4096 frames.
         let capacity = (max_prime * 3)
             .max(rate as usize / 20)
-            .max(max_prime + 2 * 1024);
+            .max(max_prime + 2 * 4096);
         let (tx, rx) = RingBuffer::new(capacity);
         let stats = Arc::new(Stats {
             prime: AtomicUsize::new(prime),
+            low: AtomicUsize::new(usize::MAX),
             ..Stats::default()
         });
         let start = Instant::now();
@@ -405,8 +550,10 @@ impl<const N: usize> Worker<N> {
                 native: false,
                 input: [[0.0; MS]; N],
                 output,
+                silence: Silence::new(),
                 prime,
                 adaptive,
+                watch: SourceWatch::default(),
                 rate,
                 device_ms,
                 reserve_ms: args.latency_ms as usize,
@@ -461,6 +608,7 @@ impl<const N: usize> Worker<N> {
         for asrc in &mut self.asrc {
             asrc.reset();
         }
+        self.silence.restart();
         self.missing_run = [0; 2];
         self.over_target_ms = 0;
         self.smoothed = [0.0; 2];
@@ -479,6 +627,15 @@ impl<const N: usize> Worker<N> {
     }
 
     fn adjust_reserve(&mut self, now_us: u64) {
+        let paused = self.watch.observe(
+            self.timeline.newest(),
+            self.timeline.rate(),
+            self.timeline.restarts,
+            now_us,
+        );
+        let (rounds, pauses) = (self.watch.rounds, self.watch.pauses);
+        let lost = self.timeline.losses;
+        let quantum = self.stats.quantum.load(Ordering::Relaxed);
         let Some(adaptive) = &mut self.adaptive else {
             return;
         };
@@ -488,27 +645,83 @@ impl<const N: usize> Worker<N> {
         let under = self.stats.under.load(Ordering::Acquire);
         let packets = self.timeline.packets.iter().sum::<u64>();
         let restarts = self.timeline.restarts;
-        if adaptive.under != under {
-            adaptive.unexplained = Some((now_us, packets, restarts));
+        let low = self.stats.low.swap(usize::MAX, Ordering::Relaxed);
+        if adaptive.lost != lost {
+            adaptive.lost = lost;
+            adaptive.quiet_us = adaptive.quiet_us.max(now_us + 50_000);
+            adaptive.near = None;
         }
+        // A larger device buffer empties the queue once. That says nothing
+        // about the network.
+        if adaptive.quantum != quantum {
+            if adaptive.quantum != 0 {
+                adaptive.changed_us = now_us + 1_000_000;
+                adaptive.quiet_us = now_us + 5_000_000;
+                adaptive.near = None;
+            }
+            adaptive.quantum = quantum;
+        }
+        if now_us < adaptive.changed_us {
+            adaptive.under = under;
+            adaptive.unexplained = None;
+        }
+        if paused {
+            // The queue is shorter by the pause until it has filled up again.
+            adaptive.quiet_us = adaptive.quiet_us.max(now_us + 5_000_000);
+            adaptive.near = None;
+        }
+        if adaptive.under != under {
+            adaptive.unexplained = Some((now_us, packets, restarts, rounds, pauses));
+            adaptive.near = None;
+        }
+        // Less than 1 ms to spare is a near miss. Growing the queue is not
+        // audible, running dry is, so act before that. A packet that never
+        // comes also drains the queue, for as long as the wait for it, and a
+        // longer reserve would not bring it back. Give a step time to settle.
+        if low < self.device_ms
+            && adaptive.near.is_none()
+            && now_us >= adaptive.quiet_us
+            && now_us >= adaptive.next_increase_us + 4_000_000
+        {
+            adaptive.near = Some((now_us, packets, restarts, rounds, pauses));
+        }
+        let near = match adaptive.near {
+            Some((since, _, session, ..)) if session != restarts || now_us > since + 600_000 => {
+                adaptive.near = None;
+                false
+            }
+            // The stream went on, and its source had not stood still.
+            Some((_, seen, _, round, _)) => packets >= seen + 40 && rounds >= round + 2,
+            None => false,
+        };
         // The queue also runs dry when the sender stops. Only an underrun
         // that the same stream plays on from is an interruption that a
-        // longer reserve could have covered.
+        // longer reserve could have covered, unless the source stood still.
+        // That shows in the second round after it: the first may have begun
+        // before.
         let resumed = adaptive
             .unexplained
-            .is_some_and(|(_, seen, session)| session == restarts && packets >= seen + 4);
+            .is_some_and(|(_, seen, session, round, before)| {
+                session == restarts
+                    && packets >= seen + 4
+                    && rounds >= round + 2
+                    && pauses == before
+            });
         let ended = adaptive
             .unexplained
-            .is_some_and(|(since, _, session)| session != restarts || now_us > since + 250_000);
+            .is_some_and(|(since, _, session, _, before)| {
+                session != restarts || pauses != before || now_us > since + 600_000
+            });
         if resumed || ended {
             adaptive.unexplained = None;
         }
         let interrupted = adaptive.late != self.timeline.late || (resumed && !ended);
         adaptive.late = self.timeline.late;
         adaptive.under = under;
-        if !interrupted || now_us < adaptive.next_increase_us {
+        if !(interrupted || near) || now_us < adaptive.next_increase_us {
             return;
         }
+        adaptive.near = None;
         // Settle before reacting to another fault. Keep the new target
         // for the session so audio never has to skip ahead to shrink it.
         // Running dry silences every channel, and often happens again: take a
@@ -746,18 +959,21 @@ impl<const N: usize> Worker<N> {
                     self.catchup_ms += 1;
                 }
             }
+            let active = self.silence.update(&self.input, &mut self.output);
             let before = std::mem::replace(&mut self.applied, self.correction);
             let asrc = &mut self.asrc[usize::from(self.native)];
             asrc.set_resample_ratio_relative(1.0 + self.correction, true)
                 .map_err(io::Error::other)?;
             let (_, n) = asrc
-                .process_into_buffer(&self.input, &mut self.output, None)
+                .process_into_buffer(&self.input, &mut self.output, Some(active))
                 .map_err(io::Error::other)?;
             // The ratio ramps from the previous correction to this one.
             let expected = MS as f64 * self.base * (1.0 + (before + self.correction) * 0.5);
             self.fraction = (self.fraction + expected - n as f64).clamp(-1.0, 1.0);
             if self.ring.slots() < n || self.over_target_ms >= 12 {
-                self.overflow += 1;
+                // Once for a stalled device, however long it stands still.
+                let heard = self.stats.drained_generation.load(Ordering::Acquire);
+                self.overflow += u64::from(heard == self.generation);
                 self.reset();
                 break;
             }
@@ -796,6 +1012,8 @@ impl<const N: usize> Worker<N> {
         ];
         if tx
             .push(Snapshot {
+                repaired: self.timeline.repaired,
+                pauses: self.watch.pauses,
                 counters,
                 buses: self.timeline.bus_counters(),
                 sides: self.timeline.stereo_progress(),
@@ -832,7 +1050,7 @@ impl<const N: usize> Worker<N> {
         let policy = if args.meters {
             let grant = crate::schedule::LivePolicy::request();
             if grant.is_none() {
-                eprintln!("SPante scheduler fallback: interactive");
+                eprintln!("DriftNet scheduler fallback: interactive");
             }
             grant
         } else {
@@ -1030,7 +1248,7 @@ mod tests {
     use clap::Parser;
 
     fn pair(rate: u32, ms: &str) -> (Worker, Output) {
-        let args = Args::parse_from(["spante-rx", "--split", "--null", "--latency-ms", ms]);
+        let args = Args::parse_from(["driftnet-rx", "--split", "--null", "--latency-ms", ms]);
         Worker::<CH>::new(&args, rate).unwrap()
     }
 
@@ -1098,7 +1316,7 @@ mod tests {
 
     fn stereo_worker(extra: &[&'static str]) -> (Worker<STEREO>, Output<STEREO>) {
         let mut argv = vec![
-            "spante-rx",
+            "driftnet-rx",
             "--null",
             "--split",
             "--buses",
@@ -1200,7 +1418,7 @@ mod tests {
     fn stereo_solo_preview_and_mix_keep_tracks_in_stereo() {
         for mode in [None, Some("7"), Some("mix")] {
             let mut argv = vec![
-                "spante-rx",
+                "driftnet-rx",
                 "--live",
                 "--split",
                 "--buses",
@@ -1242,7 +1460,7 @@ mod tests {
     #[test]
     fn buses_follow_tracks_through_reordering_rollover_and_bus_outage() {
         let args = Args::parse_from([
-            "spante-rx",
+            "driftnet-rx",
             "--null",
             "--split",
             "--buses",
@@ -1303,7 +1521,7 @@ mod tests {
         for reserve in ["2", "4", "5"] {
             for quantum in [64, 128] {
                 let args = Args::parse_from([
-                    "spante-rx",
+                    "driftnet-rx",
                     "--null",
                     "--split",
                     "--buses",
@@ -1350,7 +1568,7 @@ mod tests {
     fn all_stereo_previews_keep_left_and_right_separate() {
         for (name, start) in [("master", CH), ("fx", CH + 2), ("phones", CH + 4)] {
             let args = Args::parse_from([
-                "spante-rx",
+                "driftnet-rx",
                 "--live",
                 "--split",
                 "--buses",
@@ -1385,7 +1603,7 @@ mod tests {
         const TRACK_BYTES: usize = 12 + 8 * MS * 3;
         const BUS_BYTES: usize = 12 + net::BUS_CH * MS * 3;
         const STEREO_BUS_BYTES: usize = 12 + net::STEREO_BUS_CH * MS * 3;
-        let input = std::env::var_os("SPANTE_TEST_RTP").map(|path| std::fs::read(path).unwrap());
+        let input = std::env::var_os("DRIFTNET_TEST_RTP").map(|path| std::fs::read(path).unwrap());
         match input.as_ref().map(Vec::len) {
             None => network_to_driver::<STEREO>(None, 0),
             Some(len) if len == 5000 * 2 * TRACK_BYTES => {
@@ -1413,17 +1631,17 @@ mod tests {
                     net::BUS_CH
                 };
         let out_dir = std::path::PathBuf::from(
-            std::env::var_os("SPANTE_DRIVER_OUT")
+            std::env::var_os("DRIFTNET_DRIVER_OUT")
                 .expect("run mac/build.sh in DriftNet to supply the driver and test host"),
         );
         let mut host = Command::new(out_dir.join("driver-probe"))
-            .arg(out_dir.join("Spante16.driver"))
+            .arg(out_dir.join("DriftNet.driver"))
             .arg("--frames")
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
         let extended = input.is_none() || stride != 2 * TRACK_BYTES;
-        let mut argv = vec!["spante-rx", "--null", "--split", "--buses"];
+        let mut argv = vec!["driftnet-rx", "--null", "--split", "--buses"];
         if N == STEREO {
             argv.push("--stereo");
         }
@@ -1562,7 +1780,7 @@ mod tests {
 
     #[test]
     fn preview_gain_preserves_quiet_mix_and_bounds_correlated_peaks() {
-        let args = Args::parse_from(["spante-rx", "--split", "--live", "--preview"]);
+        let args = Args::parse_from(["driftnet-rx", "--split", "--live", "--preview"]);
         let (mut worker, mut out) = Worker::<CH>::new(&args, RATE).unwrap();
         let mut one = [0.0; CH];
         one[15] = 0.5;
@@ -1589,7 +1807,7 @@ mod tests {
 
     #[test]
     fn preview_clears_startup_and_underrun_padding() {
-        let args = Args::parse_from(["spante-rx", "--split", "--live", "--preview"]);
+        let args = Args::parse_from(["driftnet-rx", "--split", "--live", "--preview"]);
         let (mut worker, mut out) = Worker::<CH>::new(&args, RATE).unwrap();
         let prime = out.stats.prime.load(Ordering::Relaxed);
         for _ in 0..=prime {
@@ -1991,7 +2209,7 @@ mod tests {
     fn stopped_callback_never_exceeds_ring_capacity() {
         let (mut w, mut out) = pair(RATE, "5");
         let mut audio = [0.0; MS * CH];
-        for n in 0..80 {
+        for n in 0..300 {
             for flow in 0..2 {
                 net::test_packet(&mut w.timeline, flow, n);
             }
@@ -2000,7 +2218,9 @@ mod tests {
                 out.drain_at(&mut audio, CH, u64::from(n) * 1000);
             }
             if w.overflow > 0 {
-                assert!((64..=66).contains(&n), "packet {n}");
+                // The callback took about 16 of these packets.
+                let full = (w.ring.buffer().capacity() / MS) as u32 + 16;
+                assert!((full - 2..=full).contains(&n), "packet {n} of {full}");
                 return;
             }
         }
@@ -2144,7 +2364,7 @@ mod tests {
         batches: bool,
         max_ms: Option<&str>,
     ) -> (JitterResult, usize) {
-        let mut args = vec!["spante-rx", "--split", "--null", "--latency-ms", ms];
+        let mut args = vec!["driftnet-rx", "--split", "--null", "--latency-ms", ms];
         if N >= FULL {
             args.push("--buses");
         }
@@ -2267,10 +2487,10 @@ mod tests {
     fn all_22_channels_cover_independent_bursts_and_sequence_wrap() {
         for quantum in [64, 128] {
             for stagger in [0, 500] {
-                assert_eq!(
-                    jitter_trial::<FULL>("4", quantum, stagger, 0, false, Some("8")),
-                    ((0, 0, 0, 0, 0), 4)
-                );
+                let (errors, reserve) =
+                    jitter_trial::<FULL>("4", quantum, stagger, 0, false, Some("8"));
+                assert_eq!(errors, (0, 0, 0, 0, 0));
+                assert!((4..=5).contains(&reserve), "{quantum} {stagger}: {reserve}");
             }
         }
     }
@@ -2286,11 +2506,11 @@ mod tests {
                     ((0, 0, 0, 0, 0), 4),
                     "{quantum} frames, {stagger} us stagger"
                 );
-                assert_eq!(
-                    jitter_trial::<STEREO>("4", quantum, stagger, 0, false, Some("8")),
-                    ((0, 0, 0, 0, 0), 4),
-                    "adaptive, {quantum} frames, {stagger} us stagger"
-                );
+                // Adaptive adds 1 ms where those bursts leave less than that.
+                let (errors, reserve) =
+                    jitter_trial::<STEREO>("4", quantum, stagger, 0, false, Some("8"));
+                assert_eq!(errors, (0, 0, 0, 0, 0), "adaptive, {quantum} {stagger}");
+                assert!((4..=5).contains(&reserve), "{quantum} {stagger}: {reserve}");
             }
         }
     }
@@ -2354,10 +2574,10 @@ mod tests {
     fn adaptive_reserve_absorbs_repeated_bursts() {
         for quantum in [64, 128] {
             for stagger in [0, 500] {
-                assert_eq!(
-                    jitter_trial::<CH>("4", quantum, stagger, 0, false, Some("8")),
-                    ((0, 0, 0, 0, 0), 4),
-                );
+                let (errors, reserve) =
+                    jitter_trial::<CH>("4", quantum, stagger, 0, false, Some("8"));
+                assert_eq!(errors, (0, 0, 0, 0, 0));
+                assert!((4..=5).contains(&reserve), "{quantum} {stagger}: {reserve}");
                 let ((under, late, missing, overflow, bad), reserve) =
                     jitter_trial::<CH>("4", quantum, stagger, 250, true, Some("8"));
                 assert!((6..=7).contains(&reserve), "{quantum} {stagger}: {reserve}");
@@ -2370,7 +2590,7 @@ mod tests {
     #[test]
     fn adaptive_reserve_is_bounded_and_ignores_packet_loss_without_late_arrivals() {
         let args = Args::parse_from([
-            "spante-rx",
+            "driftnet-rx",
             "--split",
             "--null",
             "--latency-ms",
@@ -2392,16 +2612,18 @@ mod tests {
         w.adjust_reserve(2_000_000);
         assert_eq!(w.reserve_ms, 5);
 
-        // An underrun counts once the same stream has played on.
+        // An underrun counts once the same stream has played on for two rounds.
         w.stats.under.store(1, Ordering::Release);
         w.adjust_reserve(3_000_000);
         assert_eq!(w.reserve_ms, 5);
         w.timeline.packets = [2, 2];
+        w.watch.rounds += 2;
         w.adjust_reserve(3_002_000);
         assert_eq!((w.reserve_ms, w.prime), (6, 265));
         w.stats.under.store(2, Ordering::Release);
         w.adjust_reserve(5_000_000);
         w.timeline.packets = [4, 4];
+        w.watch.rounds += 2;
         w.adjust_reserve(5_002_000);
         assert_eq!((w.reserve_ms, w.prime), (6, 265));
         assert_eq!(out.stats.prime.load(Ordering::Relaxed), 265);
@@ -2492,6 +2714,307 @@ mod tests {
                 assert_eq!(w.stats.under.load(Ordering::Relaxed), 0, "{context}");
                 assert_eq!(w.timeline.missing, 2 * MS as u64, "{context}");
             }
+        }
+    }
+
+    // Frames that never came, on any port.
+    fn gaps<const N: usize>(w: &Worker<N>) -> u64 {
+        let q = &w.timeline;
+        q.missing
+            + q.bus_counters().map_or(0, |(_, gaps)| gaps)
+            + q.stereo_counters().map_or(0, |(_, gaps)| gaps)
+    }
+
+    // A native session on simulated clocks. `quantum` gives the device buffer
+    // at a time, or 0 while the device stands still, in microseconds.
+    fn device_play(
+        w: &mut Worker<STEREO>,
+        out: &mut Output<STEREO>,
+        ticks: u32,
+        flows: &[usize],
+        quantum: impl Fn(u64) -> usize,
+        delay: impl Fn(u32) -> u64,
+    ) {
+        let mut events = Vec::new();
+        for n in 0..ticks {
+            for &flow in flows {
+                events.push((u64::from(n) * 160_000 / 147 + delay(n), flow, n));
+            }
+        }
+        events.sort_by_key(|e| e.0);
+        let mut events = events.into_iter().peekable();
+        let mut frames = 0;
+        loop {
+            let now = frames * 1000 / 48;
+            while let Some((at, flow, n)) = events.next_if(|e| e.0 <= now) {
+                net::inject(&mut w.timeline, flow, &net::noise_packet(flow, n, 0, 0));
+                w.pump_with(at, |_, _| Ok(())).unwrap();
+            }
+            if events.peek().is_none() {
+                return;
+            }
+            match quantum(now) {
+                0 => frames += 48,
+                size => {
+                    out.drain_at(&mut vec![0.0; size * STEREO], STEREO, now);
+                    frames += size as u64;
+                }
+            }
+        }
+    }
+
+    // Measured on an SP-16 whose audio engine stopped for 11 to 36 ms at a
+    // time: the missing audio was never made. Raising the reserve only adds delay.
+    #[test]
+    fn a_sampler_that_stands_still_does_not_raise_the_reserve() {
+        let all = [2, 3, 4, 0, 1, 5];
+        let stops = [
+            (4000, 20),
+            (8500, 15),
+            (14_000, 11),
+            (17_000, 36),
+            (26_000, 19),
+            (33_000, 4),
+        ];
+        for quantum in [64, 128, 512] {
+            for start in ["4", "8"] {
+                let mut args = vec!["driftnet-rx", "--split", "--null", "--buses", "--stereo"];
+                args.extend(["--repair", "--latency-ms", start, "--max-latency-ms", "20"]);
+                let play = |delay: &dyn Fn(u32) -> u64| {
+                    let (mut w, mut out) =
+                        Worker::<STEREO>::new(&Args::parse_from(args.clone()), RATE).unwrap();
+                    device_play(&mut w, &mut out, 42_000, &all, |_| quantum, delay);
+                    let under = w.stats.under.load(Ordering::Relaxed);
+                    (w.reserve_ms, w.watch.pauses, under)
+                };
+                let jitter = |n: u32| u64::from(n) * 7919 % 2000;
+                // The source stops: everything after it is later for good.
+                let (reserve, pauses, under) = play(&|n| {
+                    let stopped = stops.iter().filter(|s| n >= s.0).map(|s| s.1).sum::<u64>();
+                    stopped * 1000 + jitter(n)
+                });
+                let context = format!("{quantum} frames, {start} ms");
+                assert!(under >= 3, "{context}: {under} underruns");
+                assert_eq!(
+                    (reserve.to_string().as_str(), pauses),
+                    (start, 6),
+                    "{context}"
+                );
+                // The network stops: the same packets come in one burst.
+                let (reserve, pauses, under) = play(&|n| {
+                    let at = |n: u32| u64::from(n) * 160_000 / 147;
+                    let held = stops
+                        .iter()
+                        .find(|s| n >= s.0 && at(n) < at(s.0) + s.1 * 1000);
+                    held.map_or(0, |s| at(s.0) + s.1 * 1000 - at(n))
+                        .max(jitter(n))
+                });
+                assert!(under >= 1, "{context}: {under} underruns");
+                assert!(reserve > 8, "{context}: {reserve} ms after a late network");
+                assert_eq!(pauses, 0, "{context}");
+            }
+        }
+    }
+
+    // Channels start and stop at any sample, for any time, at both rates.
+    #[test]
+    fn leaving_out_silent_channels_changes_no_sample() {
+        for native in [true, false] {
+            let play = |off: bool| {
+                let (mut w, mut out) = stereo_worker(&["--repair"]);
+                w.silence.off = off;
+                let (mut heard, mut left_out) = (Vec::new(), 0usize);
+                let mut buf = vec![0.0; 128 * STEREO];
+                let mut seed = 99u32;
+                let mut random = move |n: u32| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 8) % n
+                };
+                // Samples left before channel c changes between sound and silence.
+                let mut left = [0u32; STEREO];
+                let mut sounds = [false; STEREO];
+                let mut callback = 0u64;
+                for n in 0..4000u32 {
+                    let at = if native {
+                        u64::from(n) * 160_000 / 147
+                    } else {
+                        u64::from(n) * 1000
+                    };
+                    while callback * 128 * 1000 / 48 <= at {
+                        let now = callback * 128 * 1000 / 48;
+                        out.drain_at(&mut buf, STEREO, now);
+                        heard.extend(buf.iter().map(|x| x.to_bits()));
+                        callback += 1;
+                    }
+                    let mut planes = [[0.0f32; MS]; STEREO];
+                    for (c, plane) in planes.iter_mut().enumerate() {
+                        for x in plane.iter_mut() {
+                            if left[c] == 0 {
+                                sounds[c] = !sounds[c];
+                                left[c] = 1 + random([40, 400, 9000][c % 3]);
+                            }
+                            left[c] -= 1;
+                            if sounds[c] {
+                                *x = (random(1 << 24) as f32 - 8388608.0) / 8388608.0;
+                            }
+                        }
+                    }
+                    for flow in [2, 3, 4, 0, 1] {
+                        let mut p = net::noise_packet(flow, n, 0, 0);
+                        p[1] = p[1] & 128 | if native { 98 } else { 97 };
+                        let first = [0, 8, 32, 16, 24][flow];
+                        for (i, s) in p[12..].chunks_exact_mut(3).enumerate() {
+                            let x = (planes[first + i % 8][i / 8] * 8388608.0) as i32;
+                            s.copy_from_slice(&x.to_be_bytes()[1..]);
+                        }
+                        net::inject(&mut w.timeline, flow, &p);
+                    }
+                    w.pump_with(at, |_, _| Ok(())).unwrap();
+                    left_out += w.silence.active.iter().filter(|a| !**a).count();
+                    if n == 2500 {
+                        w.reset(); // as after a stall: everything starts over
+                    }
+                }
+                (heard, left_out)
+            };
+            let (reference, none) = play(true);
+            let (heard, left_out) = play(false);
+            assert_eq!(none, 0);
+            assert!(left_out > 4000, "{left_out}");
+            assert!(reference.iter().filter(|x| **x != 0).count() > 1_000_000);
+            assert!(heard == reference, "native {native}");
+        }
+    }
+
+    #[test]
+    fn near_misses_count_without_a_flow_that_never_comes() {
+        for flows in [
+            &[2, 3, 4, 0, 1][..],
+            &[3, 4, 0, 1],
+            &[2, 4, 0, 1],
+            &[2, 3, 4, 0],
+        ] {
+            let (mut w, mut out) = stereo_worker(&["--max-latency-ms", "12"]);
+            device_play(&mut w, &mut out, 64_000, flows, |_| 128, growing_delay);
+            assert_eq!(w.stats.under.load(Ordering::Relaxed), 0, "{flows:?}");
+            assert!(
+                (6..=9).contains(&w.reserve_ms),
+                "{flows:?}: {}",
+                w.reserve_ms
+            );
+        }
+    }
+
+    #[test]
+    fn every_device_buffer_plays_and_changing_it_is_not_a_network_fault() {
+        let all = [2, 3, 4, 0, 1, 5];
+        for quantum in [512, 1024, 2048, 4096] {
+            for start in ["4", "20"] {
+                let mut args = vec!["driftnet-rx", "--split", "--null", "--buses", "--stereo"];
+                args.extend(["--repair", "--latency-ms", start, "--max-latency-ms", "20"]);
+                let (mut w, mut out) =
+                    Worker::<STEREO>::new(&Args::parse_from(args), RATE).unwrap();
+                device_play(&mut w, &mut out, 10_000, &all, |_| quantum, |_| 0);
+                let faults = (w.stats.under.load(Ordering::Relaxed), w.overflow, gaps(&w));
+                assert_eq!(faults, (0, 0, 0), "{quantum} frames, {start} ms");
+                assert_eq!(w.reserve_ms.to_string(), start, "{quantum} frames");
+            }
+        }
+        for (a, b) in [(512, 1024), (64, 512), (512, 128)] {
+            let (mut w, mut out) = stereo_worker(&["--max-latency-ms", "20", "--repair"]);
+            let turn = |t: u64| if t / 5_000_000 % 2 == 0 { a } else { b };
+            device_play(&mut w, &mut out, 40_000, &all, turn, |n| {
+                u64::from(n) * 43 % 150
+            });
+            assert_eq!(w.reserve_ms, 4, "{a} and {b} frames");
+        }
+    }
+
+    #[test]
+    fn a_stalled_device_counts_as_one_reset() {
+        for ms in [300, 1500] {
+            let (mut w, mut out) = stereo_worker(&["--max-latency-ms", "20"]);
+            let stall = 4_000_000..4_000_000 + ms * 1000;
+            let quantum = |t: u64| if stall.contains(&t) { 0 } else { 512 };
+            device_play(&mut w, &mut out, 8_000, &[2, 3, 4, 0, 1], quantum, |_| 0);
+            assert_eq!(w.overflow, 1, "{ms} ms");
+        }
+    }
+
+    // Packets bunch up a little more each second, as on a Mac that gets busy.
+    fn growing_delay(n: u32) -> u64 {
+        let worst = u64::from(n / 1000).min(60) * 100;
+        worst.saturating_sub(u64::from(n % 500) * 1000)
+    }
+
+    #[test]
+    fn a_near_miss_raises_the_reserve_before_anything_is_lost() {
+        for quantum in [64, 144, 512] {
+            let play = |extra: &[&'static str]| {
+                let (mut w, mut out) = stereo_worker(extra);
+                stereo_play(&mut w, &mut out, 0..70_000, quantum, |_, n| {
+                    Some(growing_delay(n))
+                });
+                (
+                    w.stats.under.load(Ordering::Relaxed),
+                    gaps(&w) + w.timeline.late,
+                    w.reserve_ms,
+                )
+            };
+            let (under, _, _) = play(&[]);
+            assert!(under > 0, "{quantum}: the fixed reserve should run dry");
+            let (under, lost, reserve) = play(&["--max-latency-ms", "12"]);
+            eprintln!("{quantum} frames: reserve {reserve} ms");
+            assert_eq!((under, lost), (0, 0), "{quantum} frames, {reserve} ms");
+            assert!((6..=8).contains(&reserve), "{quantum} frames, {reserve} ms");
+        }
+    }
+
+    #[test]
+    fn steady_audio_and_lost_packets_are_not_near_misses() {
+        for quantum in [64, 144, 512] {
+            let (mut w, mut out) = stereo_worker(&["--max-latency-ms", "12"]);
+            stereo_play(&mut w, &mut out, 0..60_000, quantum, |flow, n| {
+                (flow as u32 != n / 700 % 5 || n % 700 != 350).then_some(u64::from(n) * 43 % 1500)
+            });
+            assert!(gaps(&w) > 0);
+            assert_eq!(w.reserve_ms, 4, "{quantum} frames");
+        }
+    }
+
+    #[test]
+    fn single_losses_on_any_port_are_repaired_without_a_gap_or_a_longer_reserve() {
+        for quantum in [64usize, 144, 512] {
+            let (mut w, mut out) = stereo_worker(&["--max-latency-ms", "12", "--repair"]);
+            let mut buf = vec![0.0; quantum * STEREO];
+            let (mut n, mut callback, mut lost) = (0u32, 0u64, 0);
+            while n < 20_000 {
+                // 44.1 kHz packets: one every 160 / 147 ms.
+                let at = u64::from(n) * 160_000 / 147;
+                while callback * quantum as u64 * 1000 / 48 <= at {
+                    let now = callback * quantum as u64 * 1000 / 48;
+                    w.pump_with(now, |_, _| Ok(())).unwrap();
+                    out.drain_at(&mut buf, STEREO, now);
+                    callback += 1;
+                }
+                for flow in [2, 3, 4, 0, 1, 5] {
+                    if n % 50 == 20 && flow == (n / 50 % 6) as usize {
+                        lost += u64::from(flow != 5);
+                    } else {
+                        net::inject(&mut w.timeline, flow, &net::noise_packet(flow, n, 0, 0));
+                    }
+                }
+                w.pump_with(at, |_, _| Ok(())).unwrap();
+                n += 1;
+            }
+            assert_eq!(
+                (w.timeline.repaired, gaps(&w)),
+                (lost, 0),
+                "{quantum} frames"
+            );
+            assert_eq!(w.timeline.late, 0, "{quantum} frames");
+            assert_eq!(w.stats.under.load(Ordering::Relaxed), 0, "{quantum} frames");
+            assert_eq!(w.reserve_ms, 4, "{quantum} frames");
         }
     }
 
@@ -2629,7 +3152,7 @@ mod tests {
     // Run 25 simulated seconds. `device` maps a callback's number to when it
     // runs, in microseconds. Returns the worker after the last packet.
     fn steady_play(extra: &[&str], quantum: u64, device: impl Fn(u64) -> u64) -> Worker<CH> {
-        let mut argv = vec!["spante-rx", "--null", "--split", "--latency-ms", "4"];
+        let mut argv = vec!["driftnet-rx", "--null", "--split", "--latency-ms", "4"];
         argv.extend(extra);
         let (mut w, mut out) = Worker::<CH>::new(&Args::parse_from(argv), RATE).unwrap();
         let mut buf = vec![0.0; quantum as usize * CH];
@@ -2757,7 +3280,7 @@ mod tests {
         for quantum in [64, 128, 256] {
             for lost in 0..5 {
                 for ms in ["3", "4", "5"] {
-                    let mut argv = vec!["spante-rx", "--null", "--split", "--buses", "--stereo"];
+                    let mut argv = vec!["driftnet-rx", "--null", "--split", "--buses", "--stereo"];
                     argv.extend(["--latency-ms", ms]);
                     let (mut w, mut out) =
                         Worker::<STEREO>::new(&Args::parse_from(argv), RATE).unwrap();

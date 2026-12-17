@@ -69,7 +69,7 @@ def main():
     print(f"Silent CoreAudio trials, logs in {run}", flush=True)
     # The app runs with a bounded meter queue and a time-constrained worker.
     # Use the same scheduling path and keep logging off that worker.
-    cmd = [ROOT / "rx/target/release/spante-rx", "--split", "--live", "--silent", "--meters",
+    cmd = [ROOT / "rx/target/release/driftnet-rx", "--split", "--live", "--silent", "--meters",
            "--seconds", str(args.seconds), "--group", args.group, "--interface", args.interface,
            "--port", str(args.port)]
     if args.stereo:

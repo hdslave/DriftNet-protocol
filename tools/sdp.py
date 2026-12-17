@@ -50,10 +50,10 @@ def main():
             flows.append(("17-22", "17-22", 6))
     pt = 97 if args.stereo else 96
     for flow, (name, tracks, width) in enumerate(flows):
-        lines = ["v=0", f"o=- {session+flow} 1 IN IP4 {args.source}", f"s=SPante {name}",
+        lines = ["v=0", f"o=- {session+flow} 1 IN IP4 {args.source}", f"s=DriftNet {name}",
                  f"c=IN IP4 {addr}", "t=0 0", f"m=audio {5004+2*flow} RTP/AVP {pt}",
                  f"a=rtpmap:{pt} L24/48000/{width}", "a=ptime:1", "a=sendonly", *clock]
-        path = args.out / f"spante-{tracks}.sdp"
+        path = args.out / f"driftnet-{tracks}.sdp"
         path.write_bytes(("\r\n".join(lines)+"\r\n").encode("ascii"))
         print(path)
 

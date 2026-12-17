@@ -11,7 +11,7 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 #[derive(Parser, Debug)]
-#[command(version,about="Receive SPante RTP/L24 audio",group(ArgGroup::new("sink").required(true).args(["output","live","null","list_devices"])))]
+#[command(version,about="Receive DriftNet RTP/L24 audio",group(ArgGroup::new("sink").required(true).args(["output","live","null","list_devices"])))]
 struct Args {
     /// Multicast group or local bind address (0.0.0.0 for unicast).
     #[arg(long, default_value = "239.16.0.16")]
@@ -35,6 +35,9 @@ struct Args {
     /// input on the bus flow, or a mono sender's tracks on both sides.
     #[arg(long, requires = "buses")]
     stereo: bool,
+    /// Rebuild a lost packet from the sender's repair packets on port + 10.
+    #[arg(long, requires = "stereo")]
+    repair: bool,
     /// Monitor one stereo pair from the bus flow.
     #[arg(long, requires_all = ["buses", "preview"], conflicts_with = "track",
           value_parser = ["master", "fx", "phones", "input"])]
@@ -73,7 +76,8 @@ struct Args {
     /// Receive buffer budget in ms, including the reorder window.
     #[arg(long,default_value_t=5,value_parser=clap::value_parser!(u32).range(2..=100))]
     latency_ms: u32,
-    /// Increase the live reserve in 1 ms steps after a late packet or underrun, up to this limit.
+    /// Let the live reserve grow up to this limit: by 1 ms after a late packet
+    /// or when under 1 ms is left, by 2 ms after an underrun.
     #[arg(long, requires = "split", conflicts_with_all = ["output", "list_devices"],
           value_parser = clap::value_parser!(u32).range(3..=100))]
     max_latency_ms: Option<u32>,
@@ -221,7 +225,7 @@ fn run_file(args: &Args, path: &str) -> io::Result<()> {
 fn main() -> io::Result<()> {
     let args = Args::parse();
     if args.bus.as_deref() == Some("input") && !args.stereo {
-        clap::Command::new("spante-rx")
+        clap::Command::new("driftnet-rx")
             .error(
                 clap::error::ErrorKind::ArgumentConflict,
                 "--bus input needs --stereo (the dry input travels only in the stereo layout)",

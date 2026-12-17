@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SPante proof gate: the capture must equal the transmitted reference byte for byte."""
+"""DriftNet proof gate: the capture must equal the transmitted reference byte for byte."""
 import sys
 
 ref = open(sys.argv[1], "rb").read()

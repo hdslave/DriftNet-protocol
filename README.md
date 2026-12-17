@@ -1,6 +1,6 @@
-# SPante
+# DriftNet protocol
 
-SPante sends 16 post-fader tracks, in mono or stereo, and three optional stereo buses from a TORAIZ SP-16 running
+The DriftNet protocol sends 16 post-fader tracks, in mono or stereo, and three optional stereo buses from a TORAIZ SP-16 running
 [DriftOS](https://github.com/hdslave/DriftOS) over wired Ethernet.
 This repository contains the [protocol](docs/link.md), the Rust receiver
 used by DriftNet, a test sender and tools to check timing and channel order.
@@ -28,14 +28,14 @@ address as the destination to keep the stream off unrelated interfaces.
 
    ```sh
    cargo build --manifest-path rx/Cargo.toml --locked --release --features live
-   rx/target/release/spante-rx --list-devices
+   rx/target/release/driftnet-rx --list-devices
    ```
 
 2. Start the receiver. For a first check, use `--silent` to run the CoreAudio
    callback without making a sound. Omit `--silent` for monitoring.
 
    ```sh
-   rx/target/release/spante-rx --split --group 0.0.0.0 --live --silent --latency-ms 5
+   rx/target/release/driftnet-rx --split --group 0.0.0.0 --live --silent --latency-ms 5
    ```
 
 3. In a DriftOS build that includes the sender, set `driftnet=<Mac Ethernet IPv4>`
@@ -45,8 +45,6 @@ address as the destination to keep the stream off unrelated interfaces.
    sends directly without an Auto selection. The same options work as
    command-line arguments prefixed with `--`. Use the
    normal sampler engine. The standalone diagnostic test tone bypasses it.
-   Earlier DriftOS builds call these options `spante` and
-   `spante_interface`. Newer builds still accept the old names.
 
 4. Play all tracks, exercise track mutes, change screens and watch the
    counters. Use Ctrl-C to stop. See the [measurement guide](docs/link.md)
@@ -98,14 +96,18 @@ A sender without the stereo layout still plays, with each track the same on
 both sides and the input silent. `--track 7` monitors track 7 in stereo and
 `--preview --bus input` the input. Permit UDP 5010 and 5012 as well. All five
 flows need about 45 Mbit/s on the wire, which the SP-16's 100 Mbit/s link
-carries. See [stereo tracks](docs/link.md#stereo-tracks).
+carries. Add `--repair` to rebuild lost packets from a sixth flow on UDP 5014,
+for about 54 Mbit/s in all. See [stereo tracks](docs/link.md#stereo-tracks).
 
 ## Routing
 
 With the split live receiver, add `--latency-ms 4 --max-latency-ms 8` to
-start at 4 ms and let interruptions or late packets on any port raise the
-reserve for the session. Each increase adds 1 ms, at most once per second.
-Stopping the sender does not count as an interruption. Omitting
+start at 4 ms and let the reserve grow for the session. It adds 1 ms when a
+callback leaves less than 1 ms queued, before anything is lost, and after a
+late packet on any port. An interruption adds 2 ms. It grows at most once per
+second. Stopping the sender and lost packets do not count, nor does a source
+that stood still: its packets stay late by the pause instead of catching up.
+Omitting
 `--max-latency-ms` selects a fixed reserve.
 
 Append `--device "name substring"` to choose an output. The receiver uses its
@@ -127,13 +129,14 @@ the average of the tracks. Extra outputs are silent.
   The top 24 bits contain the received samples. The output file is replaced.
 
   ```sh
-  rx/target/release/spante-rx --split --group 0.0.0.0 --seconds 60 -o tracks.raw
+  rx/target/release/driftnet-rx --split --group 0.0.0.0 --seconds 60 -o tracks.raw
   ```
 
 For multicast, use `driftnet=239.16.0.16`. On the SP-16 this selects `eth0`
 unless you set `driftnet_interface`. On the Mac replace `--group 0.0.0.0` with
 `--group 239.16.0.16 --interface <Mac Ethernet IPv4>`. Permit UDP ports
-5004 and 5006, plus 5008 for the buses and 5010 and 5012 for stereo tracks. All streams use the same destination.
+5004 and 5006, plus 5008 for the buses, 5010 and 5012 for stereo tracks and 5014 for repair
+packets. All streams use the same destination.
 
 ## Clock and session descriptions
 
@@ -161,7 +164,7 @@ Mix the individual tracks in the DAW.
 
 ## License
 
-SPante is MIT OR Apache-2.0. See LICENSE-MIT and LICENSE-APACHE.
+The DriftNet protocol code is MIT OR Apache-2.0. See LICENSE-MIT and LICENSE-APACHE.
 DriftOS is a separate project with its own license.
 
 Made and maintained by [hdslave](https://github.com/hdslave).
