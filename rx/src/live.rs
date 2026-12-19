@@ -381,6 +381,8 @@ struct AdaptiveReserve {
 // channel is zero, zeros in give exactly zeros out. Most sessions have
 // channels like that, and converting is nearly all of the receiver's work.
 struct Silence<const N: usize> {
+    // Output routing is fixed for this stream. Meters still see every input.
+    routed: std::ops::Range<usize>,
     // Packets of zeros in a row, up to HISTORY.
     quiet: [u8; N],
     active: [bool; N],
@@ -392,10 +394,23 @@ impl<const N: usize> Silence<N> {
     // The converter keeps two filter lengths and one packet.
     const HISTORY: u8 = (2 * SINC + MS).div_ceil(MS) as u8;
 
-    fn new() -> Self {
+    fn new(out: &Output<N>) -> Self {
+        let width = if N == STEREO { 2 } else { 1 };
+        let routed = if let Some(track) = out.track {
+            track * width..(track + 1) * width
+        } else if let Some(bus) = out.bus {
+            bus..bus + 2
+        } else if out.preview {
+            0..CH * width
+        } else {
+            0..N
+        };
+        let mut active = [false; N];
+        active[routed.clone()].fill(true);
         Self {
+            routed,
             quiet: [0; N],
-            active: [true; N],
+            active,
             #[cfg(test)]
             off: false,
         }
@@ -404,7 +419,7 @@ impl<const N: usize> Silence<N> {
     // After the converter's reset.
     fn restart(&mut self) {
         self.quiet = [0; N];
-        self.active = [true; N];
+        self.active[self.routed.clone()].fill(true);
     }
 
     fn update(&mut self, input: &[[f32; MS]; N], output: &mut [Vec<f32>]) -> &[bool] {
@@ -412,8 +427,8 @@ impl<const N: usize> Silence<N> {
         if self.off {
             return &self.active;
         }
-        for (c, plane) in input.iter().enumerate() {
-            if plane.iter().any(|&x| x != 0.0) {
+        for c in self.routed.clone() {
+            if input[c].iter().any(|&x| x != 0.0) {
                 self.quiet[c] = 0;
                 self.active[c] = true;
             } else if self.quiet[c] < Self::HISTORY {
@@ -550,7 +565,7 @@ impl<const N: usize> Worker<N> {
                 native: false,
                 input: [[0.0; MS]; N],
                 output,
-                silence: Silence::new(),
+                silence: Silence::new(&out),
                 prime,
                 adaptive,
                 watch: SourceWatch::default(),
@@ -787,6 +802,9 @@ impl<const N: usize> Worker<N> {
                         retry(&mut self.timeline, spare)?;
                         if self.timeline.restarts != old {
                             self.reset();
+                            // A marked packet can change both the rate and the
+                            // reorder budget before this same pump continues.
+                            self.follow_rate();
                             drained = false;
                             continue;
                         }
@@ -2816,6 +2834,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn preview_only_converts_routed_channels_and_meters_every_input() {
+        for (extra, routed) in [
+            (vec!["--track", "16"], 30..32),
+            (vec!["--bus", "input"], 38..40),
+            (vec![], 0..32),
+        ] {
+            let mut argv = vec![
+                "driftnet-rx",
+                "--split",
+                "--buses",
+                "--stereo",
+                "--live",
+                "--preview",
+            ];
+            argv.extend(extra);
+            let args = Args::parse_from(argv);
+            let (mut w, mut out) = Worker::<STEREO>::new(&args, RATE).unwrap();
+            let (mut reference, mut full) = Worker::<STEREO>::new(&args, RATE).unwrap();
+            reference.silence.routed = 0..STEREO;
+            reference.silence.restart();
+            let mut buf = [0.0; MS * 2];
+            let mut expected = buf;
+            for n in 0..80 {
+                if n == 40 {
+                    w.reset();
+                    reference.reset();
+                }
+                for f in [2, 3, 4, 0, 1] {
+                    let p = net::noise_packet(f, n, 0, 0);
+                    net::inject(&mut w.timeline, f, &p);
+                    net::inject(&mut reference.timeline, f, &p);
+                }
+                let now = u64::from(n) * 160_000 / 147;
+                w.pump_with(now, |_, _| Ok(())).unwrap();
+                reference.pump_with(now, |_, _| Ok(())).unwrap();
+                out.drain_at(&mut buf, 2, now);
+                full.drain_at(&mut expected, 2, now);
+                assert_eq!(buf, expected);
+                assert_eq!(w.peaks, reference.peaks);
+                assert!(w.peaks.iter().all(|&peak| peak > 0.0));
+                for (c, &active) in w.silence.active.iter().enumerate() {
+                    assert_eq!(active, routed.contains(&c));
+                }
+            }
+            assert!(buf.iter().any(|&s| s != 0.0));
+        }
+    }
+
     // Channels start and stop at any sample, for any time, at both rates.
     #[test]
     fn leaving_out_silent_channels_changes_no_sample() {
@@ -3384,6 +3451,27 @@ mod tests {
                 assert_eq!((progress, gaps), (received, 0));
             }
         }
+    }
+
+    #[test]
+    fn a_restart_during_recovery_uses_the_new_rate_for_the_first_packet() {
+        let (mut w, _out) = stereo_worker(&[]);
+        for n in 0..4 {
+            net::stereo_packet(&mut w.timeline, 0, n);
+        }
+        w.stats.next_callback_us.store(1000, Ordering::Relaxed);
+        w.pump_with(0, |q, _| {
+            for f in [2, 3, 4, 0, 1] {
+                net::inject(q, f, &net::noise_packet(f, 0, 0, 0));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(w.timeline.restarts, 1);
+        assert_eq!(w.timeline.depth(), 0);
+        assert!(w.native);
+        assert_eq!(w.budget, 3 * MS);
+        assert_eq!(w.generation, 1);
     }
 
     #[test]

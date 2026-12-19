@@ -118,7 +118,11 @@ impl Receiver {
     fn read_port(&mut self, flow: usize, timeline: &mut Timeline) -> io::Result<bool> {
         match self.sockets[flow].recv_from(&mut self.buf) {
             Ok((len, addr)) => {
-                self.next = (flow + 1) % self.sockets.len();
+                // A repair always goes last. It must not also send the
+                // next round back to port zero, starving later audio ports.
+                if flow != REPAIR_FLOW {
+                    self.next = (flow + 1) % self.sockets.len().min(REPAIR_FLOW);
+                }
                 if self.source.is_some_and(|ip| addr.ip() != ip) {
                     return Ok(true);
                 }
@@ -209,22 +213,29 @@ impl Receiver {
         Ok(())
     }
 
-    // A scheduling stall can leave a burst queued on both ports. Drain
-    // already available halves before expiring a gap. Never wait for the
-    // second port or let a busy socket starve playout or the stop deadline.
-    pub fn receive(&mut self, timeline: &mut Timeline) -> io::Result<()> {
+    // One bit per socket. On a wired link the six packets of a tick can
+    // wake us separately. Avoid probing every idle socket on every wake.
+    fn readable(&self, wait_ns: i32) -> io::Result<u8> {
         let n = self.sockets.len();
         let mut fds: [PollFd; FLOWS] =
             std::array::from_fn(|i| PollFd::new(&self.sockets[i.min(n - 1)], PollFlags::IN));
         let timeout = Timespec {
             tv_sec: 0,
-            tv_nsec: 20_000_000,
+            tv_nsec: wait_ns.into(),
         };
         match poll(&mut fds[..n], Some(&timeout)) {
-            Ok(0) | Err(rustix::io::Errno::INTR) => return Ok(()),
-            Err(e) => return Err(e.into()),
-            _ => (),
+            Ok(0) | Err(rustix::io::Errno::INTR) => Ok(0),
+            Err(e) => Err(e.into()),
+            Ok(_) => Ok(fds[..n].iter().enumerate().fold(0, |mask, (i, fd)| {
+                mask | (u8::from(!fd.revents().is_empty()) << i)
+            })),
         }
+    }
+
+    // Drain queued packets before expiring a gap. Take one per ready port
+    // per round so a backlog on audio ports cannot starve repair packets.
+    pub fn receive(&mut self, timeline: &mut Timeline) -> io::Result<()> {
+        let mut ready = self.readable(20_000_000)?;
         // During capture a late half may already be queued alongside a
         // new stream marker. Give that half a chance to complete its pair.
         let preferred = if self.capture {
@@ -232,41 +243,60 @@ impl Receiver {
         } else {
             self.next
         };
-        let Some(first) = self.turn(preferred).find(|&i| !fds[i].revents().is_empty()) else {
+        let Some(first) = self.turn(preferred).find(|&i| ready & (1 << i) != 0) else {
             return Ok(());
         };
-        if !self.read_port(first, timeline)? || n == 1 {
+        if !self.read_port(first, timeline)? || self.sockets.len() == 1 {
             return Ok(());
         }
-        drain_available(timeline, self.capture, |q| {
-            for flow in self.turn(self.next) {
-                if self.read_port(flow, q)? {
-                    return Ok(true);
+        ready &= !(1 << first);
+        let complete = drain_available(timeline, self.capture, |q| {
+            if ready == 0 {
+                // A single tick cannot expire a gap. The next blocking poll
+                // also returns immediately if another packet arrived.
+                if q.depth() <= MS {
+                    return Ok(false);
                 }
+                ready = self.readable(0)?;
             }
-            Ok(false)
-        })
+            let Some(flow) = self.turn(self.next).find(|&i| ready & (1 << i) != 0) else {
+                return Ok(false);
+            };
+            ready &= !(1 << flow);
+            self.read_port(flow, q)
+        })?;
+        // A complete tick leaves room for one last read within the limit.
+        // Take its repair if already queued so the next loss does not have
+        // to drain a backlog of obsolete repairs. Never wait for one.
+        if complete && ready & (1 << REPAIR_FLOW) != 0 {
+            self.read_port(REPAIR_FLOW, timeline)?;
+        }
+        Ok(())
     }
 }
 
 // One packet has already been read. With one flow ahead a single
 // complete pair does not mean the remaining halves are missing.
+// True when a complete tick stopped the drain before its packet limit.
 fn drain_available(
     timeline: &mut Timeline,
     capture: bool,
     mut read: impl FnMut(&mut Timeline) -> io::Result<bool>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     for _ in 1..32 {
         // Give file capture a chance to write complete pairs before a
         // later packet in the same burst can reset the receive timeline.
         let ready = (capture || timeline.depth() == MS)
             && timeline.complete(MS)
             && !timeline.wait_for_aux();
-        if ready || !read(timeline)? {
+        if ready {
+            return Ok(true);
+        }
+        if !read(timeline)? {
             break;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 pub fn listen(args: &Args) -> io::Result<Receiver> {
@@ -461,6 +491,7 @@ struct Slot {
 // unrelated clock cannot advance the tracks or trigger a restart. 128 ticks
 // cover the full reorder window.
 struct AuxPacket {
+    pt: u8,
     seq: u16,
     timestamp: u32,
     ssrc: u32,
@@ -471,7 +502,6 @@ struct Aux {
     // Accepted (channels, payload type) forms: the bus flow has six channels
     // with mono tracks and eight, with the dry input, in the stereo layout.
     forms: [(usize, u8); 3],
-    width: usize,
     tag: u32,
     slots: Box<[Option<AuxPacket>]>,
     received: u64,
@@ -483,7 +513,6 @@ impl Aux {
     fn new(forms: [(usize, u8); 3], tag: u32) -> Self {
         Self {
             forms,
-            width: forms[0].0,
             tag,
             slots: (0..128).map(|_| None).collect(),
             received: 0,
@@ -502,28 +531,28 @@ impl Aux {
             .map(|&(width, _)| width)
     }
 
-    fn insert(&mut self, bytes: &[u8], width: usize) {
-        self.width = width;
+    fn insert(&mut self, bytes: &[u8], width: usize, layout: Option<u8>) {
+        let pt = bytes[1] & 0x7f;
         let seq = u16::from_be_bytes(bytes[2..4].try_into().unwrap());
         let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
         let ssrc = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
         let slot = &mut self.slots[usize::from(seq) % 128];
-        if slot
-            .as_ref()
-            .is_some_and(|p| p.seq == seq && p.timestamp == timestamp && p.ssrc == ssrc)
-        {
+        if slot.as_ref().is_some_and(|p| {
+            (p.pt == pt || Some(p.pt) == layout)
+                && p.seq == seq
+                && p.timestamp == timestamp
+                && p.ssrc == ssrc
+        }) {
             return;
         }
         let mut frames = [[0.0; AUX_CH]; MS];
-        for (frame, raw) in frames
-            .iter_mut()
-            .zip(bytes[12..].chunks_exact(3 * self.width))
-        {
+        for (frame, raw) in frames.iter_mut().zip(bytes[12..].chunks_exact(3 * width)) {
             for (out, s) in frame.iter_mut().zip(raw.chunks_exact(3)) {
                 *out = l24(s);
             }
         }
         *slot = Some(AuxPacket {
+            pt,
             seq,
             timestamp,
             ssrc,
@@ -545,14 +574,15 @@ struct Repair {
     rebuilt: u8,
     // When, until its original arrives.
     at: Option<Instant>,
-    xor: [[i32; AUX_CH]; MS],
+    // Most ticks play without a loss. Keep the bytes packed until needed.
+    payload: [u8; REPAIR_SIZE - REPAIR_HEADER],
 }
 
 impl Repair {
     // Samples come from 24-bit integers, which f32 holds exactly, so this
     // returns the bits that were on the wire.
-    fn mix(&mut self, samples: &[f32], frame: usize) {
-        for (x, s) in self.xor[frame].iter_mut().zip(samples) {
+    fn mix(row: &mut [i32; AUX_CH], samples: &[f32]) {
+        for (x, s) in row.iter_mut().zip(samples) {
             *x ^= (s * 8388608.0) as i32;
         }
     }
@@ -654,7 +684,11 @@ impl Timeline {
     fn anchor(&self, ts: u32) -> Option<(u16, u32)> {
         let source = if self.sources[0].last.is_some() { 0 } else { 1 };
         let (seq, stamp, _) = self.sources[source].last?;
-        let ticks = (ts.wrapping_sub(stamp) as i32) / MS as i32;
+        let delta = ts.wrapping_sub(stamp) as i32;
+        if delta % MS as i32 != 0 {
+            return None;
+        }
+        let ticks = delta / MS as i32;
         let ssrc = self.sources[source].ssrc? ^ if source == 0 { 0 } else { 0x80000000 };
         Some((seq.wrapping_add(ticks as u16), ssrc))
     }
@@ -665,12 +699,21 @@ impl Timeline {
         let (expected, ssrc) = self.anchor(ts)?;
         let index = usize::from(expected) % aux.slots.len();
         let packet = aux.slots[index].as_ref()?;
-        (packet.seq == expected && packet.timestamp == ts && packet.ssrc == ssrc ^ aux.tag)
+        (Some(packet.pt) == self.layout
+            && packet.seq == expected
+            && packet.timestamp == ts
+            && packet.ssrc == ssrc ^ aux.tag)
             .then_some(index)
     }
 
     fn insert_repair(&mut self, b: &[u8], arrival: Instant) {
-        let valid = b.len() == REPAIR_SIZE && b[0] == 0x80 && b[1] & 0x7f == PT_REPAIR;
+        // Four stereo track flows, with or without buses. Other masks
+        // would XOR the wrong set of channels into the missing packet.
+        let valid = b.len() == REPAIR_SIZE
+            && b[0] == 0x80
+            && b[1] & 0x7f == PT_REPAIR
+            && matches!(b[12], 0x1b | 0x1f)
+            && b[13..REPAIR_HEADER] == [0; 3];
         let Some(repairs) = self.repairs.as_mut().filter(|_| valid) else {
             self.invalid += 1;
             return;
@@ -686,14 +729,6 @@ impl Timeline {
         {
             return;
         }
-        let mut xor = [[0; AUX_CH]; MS];
-        for (out, s) in xor
-            .as_flattened_mut()
-            .iter_mut()
-            .zip(b[REPAIR_HEADER..].chunks_exact(3))
-        {
-            *out = i32::from_be_bytes([0, s[0], s[1], s[2]]);
-        }
         *slot = Some(Repair {
             seq,
             timestamp,
@@ -701,7 +736,7 @@ impl Timeline {
             covers: b[12],
             rebuilt: 0,
             at: None,
-            xor,
+            payload: b[REPAIR_HEADER..].try_into().unwrap(),
         });
         self.rebuild(timestamp, arrival);
     }
@@ -736,7 +771,7 @@ impl Timeline {
         }
         let covers = repair.covers;
         let missing = covers & !here;
-        if missing.count_ones() != 1 || covers >> REPAIR_FLOW != 0 {
+        if missing.count_ones() != 1 || !self.stereo_layout() {
             return;
         }
         let flow = missing.trailing_zeros() as usize;
@@ -746,23 +781,31 @@ impl Timeline {
         let repair = self.repairs.as_mut().unwrap()[index].as_mut().unwrap();
         repair.rebuilt = missing;
         repair.at = Some(arrival);
+        let mut xor = [[0; AUX_CH]; MS];
+        for (out, s) in xor
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(repair.payload.chunks_exact(3))
+        {
+            *out = i32::from_be_bytes([0, s[0], s[1], s[2]]);
+        }
         let aux_seq = usize::from(seq);
         for f in (0..REPAIR_FLOW).filter(|f| covers & here & (1 << f) != 0) {
             if f < 2 {
                 for (i, slot) in self.frames.range(range.clone()).enumerate() {
-                    repair.mix(&slot.samples[f * AUX_CH..(f + 1) * AUX_CH], i);
+                    Repair::mix(&mut xor[i], &slot.samples[f * AUX_CH..(f + 1) * AUX_CH]);
                 }
             } else if let Some(packet) = self.aux[f - 2]
                 .as_ref()
                 .and_then(|a| a.slots[aux_seq % a.slots.len()].as_ref())
             {
                 for (i, frame) in packet.frames.iter().enumerate() {
-                    repair.mix(frame, i);
+                    Repair::mix(&mut xor[i], frame);
                 }
             }
         }
         if flow < 2 {
-            for (slot, xor) in self.frames.range_mut(range).zip(&repair.xor) {
+            for (slot, xor) in self.frames.range_mut(range).zip(&xor) {
                 slot.mask |= missing;
                 for (out, &x) in slot.samples[flow * AUX_CH..].iter_mut().zip(xor) {
                     *out = Repair::sample(x);
@@ -772,12 +815,11 @@ impl Timeline {
         } else if let Some(aux) = self.aux[flow - 2].as_mut() {
             let index = aux_seq % aux.slots.len();
             aux.slots[index] = Some(AuxPacket {
+                pt: self.layout.unwrap(),
                 seq,
                 timestamp: ts,
                 ssrc: ssrc ^ aux.tag,
-                frames: std::array::from_fn(|i| {
-                    std::array::from_fn(|c| Repair::sample(repair.xor[i][c]))
-                }),
+                frames: std::array::from_fn(|i| std::array::from_fn(|c| Repair::sample(xor[i][c]))),
             });
         }
         self.repaired += 1;
@@ -846,12 +888,11 @@ impl Timeline {
         self.aux_awaited() != 0
     }
 
-    // Flow bits the front millisecond still needs: a missing track half,
-    // or once the tracks are complete, any active auxiliary flow. A repair
-    // packet can stand in for any of them.
+    // A late auxiliary packet may be the last input needed to repair a
+    // track half. Listen for both during the same bounded wait.
     pub fn awaited(&self) -> u8 {
-        let bits = if self.complete(MS) {
-            self.aux_awaited()
+        let tracks = if self.complete(MS) {
+            0
         } else {
             match self.missing_half() {
                 Some(flow) => 1 << flow,
@@ -859,6 +900,7 @@ impl Timeline {
                 None => 1,
             }
         };
+        let bits = tracks | self.aux_awaited();
         let repair = u8::from(bits != 0 && self.repairs.is_some());
         bits | repair << REPAIR_FLOW
     }
@@ -1107,7 +1149,7 @@ impl Timeline {
                     return;
                 }
                 let aux = self.aux[i].as_mut().unwrap();
-                aux.insert(b, width);
+                aux.insert(b, width, self.layout);
                 // A packet of this session that arrives behind the cursor is
                 // late, like one of the first two flows. It also reopens the
                 // reorder window, including when the flow always trails.
@@ -1593,6 +1635,145 @@ mod tests {
         }
     }
 
+    fn repair_receiver(capture: bool) -> Receiver {
+        Receiver {
+            sockets: (0..FLOWS)
+                .map(|_| {
+                    let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                    s.set_nonblocking(true).unwrap();
+                    s
+                })
+                .collect(),
+            source: Some(Ipv4Addr::LOCALHOST),
+            capture,
+            next: 0,
+            buf: vec![0; 65536],
+        }
+    }
+
+    #[test]
+    fn complete_ticks_do_not_leave_the_repair_port_a_burst_behind() {
+        for capture in [true, false] {
+            let mut rx = repair_receiver(capture);
+            let tx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mut q = repair_timeline();
+            // A stalled reader wakes to a dozen ticks. If it leaves the
+            // first six repair packets queued after their ticks played, the
+            // seventh repair cannot reach the gap within the drain limit.
+            for n in 0..13 {
+                for f in [2, 3, 4, 0, 1, REPAIR_FLOW] {
+                    if n != 6 || f != 0 {
+                        tx.send_to(
+                            &noise_packet(f, n, 0, 0),
+                            rx.sockets[f].local_addr().unwrap(),
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            for n in 0..13 {
+                if q.depth() < MS || !q.complete(MS) || q.wait_for_aux() {
+                    rx.receive(&mut q).unwrap();
+                }
+                pop_exact(&mut q, n, "backlog");
+            }
+            assert_eq!(q.repaired, 1);
+        }
+    }
+
+    #[test]
+    fn capture_keeps_up_with_rotating_losses_in_a_burst() {
+        let mut rx = repair_receiver(true);
+        let tx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut q = repair_timeline();
+        let mut n = 0;
+        for end in [20, 40, 60, 80, 100] {
+            for tick in n..end {
+                for f in [2, 3, 4, 0, 1, REPAIR_FLOW] {
+                    if tick % 7 != 6 || f != (tick / 7 % 6) as usize {
+                        tx.send_to(
+                            &noise_packet(f, tick, 0, 0),
+                            rx.sockets[f].local_addr().unwrap(),
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            while n < end {
+                rx.receive(&mut q).unwrap();
+                while q.depth() > 4 * MS || q.complete(MS) && !q.wait_for_aux() {
+                    pop_exact(&mut q, n, "rotating losses");
+                    n += 1;
+                }
+                assert!(
+                    n == end || rx.readable(20_000_000).unwrap() != 0,
+                    "stalled at {n}"
+                );
+            }
+        }
+        assert_eq!(q.late, 0);
+    }
+
+    #[test]
+    fn a_backlog_on_the_audio_ports_cannot_starve_a_queued_repair() {
+        let mut rx = repair_receiver(false);
+        let tx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut q = repair_timeline();
+        for f in [2, 4, 0, 1] {
+            inject(&mut q, f, &noise_packet(f, 0, 0, 0));
+        }
+        // The front tick lacks flow 3. Its repair and more audio than the
+        // 32-packet drain limit are already queued on separate sockets.
+        let send = |f: usize, n| {
+            tx.send_to(
+                &noise_packet(f, n, 0, 0),
+                rx.sockets[f].local_addr().unwrap(),
+            )
+            .unwrap();
+        };
+        send(REPAIR_FLOW, 0);
+        for n in 1..=7 {
+            for f in 0..REPAIR_FLOW {
+                send(f, n);
+            }
+        }
+        rx.receive(&mut q).unwrap();
+        assert_eq!(q.repaired, 1);
+        pop_exact(&mut q, 0, "queued repair");
+    }
+
+    #[test]
+    fn recovery_waits_for_a_late_side_that_can_unlock_a_track_repair() {
+        let mut q = repair_timeline();
+        for flow in [2, 4, 1, REPAIR_FLOW] {
+            inject(&mut q, flow, &noise_packet(flow, 0, 0, 0));
+        }
+        // The lower track packet was lost. A late side packet is enough to
+        // reconstruct it, even if nothing else arrives during the last wait.
+        assert_ne!(q.awaited() & (1 << 3), 0);
+        inject(&mut q, 3, &noise_packet(3, 0, 0, 0));
+        pop_exact(&mut q, 0, "late side");
+        assert_eq!(q.repaired, 1);
+    }
+
+    #[test]
+    fn a_side_packet_must_use_the_track_layout_even_when_it_arrives_first() {
+        for flow in 2..REPAIR_FLOW {
+            let mut q = repair_timeline();
+            let mut other_rate = noise_packet(flow, 0, 0, 0);
+            other_rate[1] = PT_STEREO;
+            other_rate[12..].fill(0);
+            inject(&mut q, flow, &other_rate);
+            for f in [2, 3, 4, 0, 1].into_iter().filter(|&f| f != flow) {
+                inject(&mut q, f, &noise_packet(f, 0, 0, 0));
+            }
+            assert!(q.wait_for_aux(), "flow {flow}");
+            inject(&mut q, flow, &noise_packet(flow, 0, 0, 0));
+            inject(&mut q, flow, &other_rate); // cannot displace the correct packet either
+            pop_exact(&mut q, 0, "correct rate");
+        }
+    }
+
     #[test]
     fn a_repair_packet_never_invents_audio() {
         let send = |q: &mut Timeline, lost: &[usize], bad: &dyn Fn(&mut Vec<u8>)| {
@@ -1620,7 +1801,7 @@ mod tests {
         // Nor with one from another session, tick or format, or one that
         // does not cover the lost flow.
         type Change = fn(&mut Vec<u8>);
-        let changes: [Change; 7] = [
+        let changes: [Change; 9] = [
             |p| p[8] ^= 1,
             |p| p[3] ^= 1,
             |p| p[7] ^= 48,
@@ -1628,6 +1809,8 @@ mod tests {
             |p| p.truncate(REPAIR_SIZE - 3),
             |p| p[12] = 0x17,
             |p| p[12] = 0xff,
+            |p| p[12] = 0x08, // not a native flow set
+            |p| p[13] = 1,    // reserved
         ];
         for (i, change) in changes.iter().enumerate() {
             let mut q = repair_timeline();
