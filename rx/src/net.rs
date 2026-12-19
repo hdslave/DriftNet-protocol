@@ -1622,9 +1622,17 @@ mod tests {
         for lost in 0..REPAIR_FLOW {
             for played in [false, true] {
                 let mut q = repair_timeline();
+                // A scheduler pause between injections must not consume
+                // the two milliseconds separating reordering from loss.
+                let start = Instant::now();
                 for n in 0..3 {
                     for flow in (0..FLOWS).filter(|&f| f != lost || n != 1) {
-                        inject(&mut q, flow, &noise_packet(flow, n, 7, 99));
+                        inject_at(
+                            &mut q,
+                            flow,
+                            &noise_packet(flow, n, 7, 99),
+                            start + Duration::from_millis(n.into()),
+                        );
                     }
                 }
                 if played {
@@ -1633,10 +1641,15 @@ mod tests {
                     }
                 }
                 // Overtaken by the repair packet, or really late, and a copy.
-                let now = Instant::now() + Duration::from_millis(if played { 5 } else { 0 });
+                let now = start + Duration::from_millis(if played { 6 } else { 2 });
                 for _ in 0..2 {
                     inject_at(&mut q, lost, &noise_packet(lost, 1, 7, 99), now);
-                    inject(&mut q, REPAIR_FLOW, &noise_packet(REPAIR_FLOW, 1, 7, 99));
+                    inject_at(
+                        &mut q,
+                        REPAIR_FLOW,
+                        &noise_packet(REPAIR_FLOW, 1, 7, 99),
+                        now,
+                    );
                 }
                 let repaired = u64::from(played);
                 assert_eq!(
@@ -1651,7 +1664,12 @@ mod tests {
                 }
                 // The stream goes on from there on every port.
                 for flow in 0..FLOWS {
-                    inject(&mut q, flow, &noise_packet(flow, 3, 7, 99));
+                    inject_at(
+                        &mut q,
+                        flow,
+                        &noise_packet(flow, 3, 7, 99),
+                        now + Duration::from_millis(1),
+                    );
                 }
                 pop_exact(&mut q, 3, "next");
                 assert_eq!(
