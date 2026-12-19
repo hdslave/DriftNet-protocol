@@ -3,6 +3,7 @@
 // pairs on four flows (payload type 97) and the dry input on the bus flow.
 // -N sends the same layout at 44.1 kHz (payload type 98), like DriftOS.
 // -Z n leaves all but the first n source channels silent.
+// -V sends six VBAN PCM24 streams in Emberline order on UDP 6980.
 // -P adds a repair packet to each tick, -X n drops one packet every n ticks.
 // Sends RTP+L24 multicast, paced in real time, and writes the transmitted
 // int32LE frames to a reference file for the bit-exact proof gate.
@@ -75,15 +76,46 @@ static void sleep_until(uint64_t deadline) {
   }
 }
 
+/* Independent test sender for the Emberline TRACKS layout. The same
+   interleaved source is also written to the optional S32LE reference. */
+static int send_vban(int fd, const struct sockaddr_in *dst, uint32_t count,
+                     int32_t samples[48][MAX_CH]) {
+  static const char names[6][16] = {"SP16-MASTER", "SP16-T01-04", "SP16-T05-08",
+                                    "SP16-T09-12", "SP16-T13-16", "SP16-BUSES"};
+  static const int base[] = {32, 0, 8, 16, 24, 34};
+  for (int i = 0; i < 6; ++i) {
+    uint8_t pkt[28 + 48 * 8 * 3] = {'V', 'B', 'A', 'N', 16, 47, 0, 2};
+    const int channels = i == 0 ? 2 : i == 5 ? 6 : 8;
+    pkt[6] = (uint8_t)(channels - 1);
+    memcpy(pkt + 8, names[i], 16);
+    for (int k = 0; k < 4; ++k)
+      pkt[24 + k] = (uint8_t)(count >> (8 * k));
+    size_t at = 28;
+    for (int f = 0; f < 48; ++f)
+      for (int c = 0; c < channels; ++c) {
+        uint32_t sample = (uint32_t)samples[f][base[i] + c];
+        for (int j = 1; j <= 3; ++j)
+          pkt[at++] = (uint8_t)(sample >> (8 * j));
+      }
+    if (sendto(fd, pkt, at, 0, (const struct sockaddr *)dst, sizeof(*dst)) < 0)
+      return -1;
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   const char *group = "239.16.0.16";
   const char *refpath = NULL;
   int port = 0, secs = 20, fpp = 24, ttl = 1, opt;
   int port_set = 0;
   int split = 0, periodic = 0, gap = 0, bus_gap = 0, buses = 0, stereo = 0, upper_gap = 0;
-  int repair = 0, drop = 0, loud = MAX_CH;
-  while ((opt = getopt(argc, argv, "BRGHSKNPX:Z:sg:p:d:f:t:r:")) != -1) {
+  int vban = 0, repair = 0, drop = 0, loud = MAX_CH;
+  while ((opt = getopt(argc, argv, "VBRGHSKNPX:Z:sg:p:d:f:t:r:")) != -1) {
     switch (opt) {
+    case 'V':
+      vban = stereo = buses = split = 1;
+      RATE = 44100;
+      break;
     case 'S':
       stereo = 1;
       break;
@@ -138,11 +170,15 @@ int main(int argc, char **argv) {
       refpath = optarg;
       break;
     default:
-      fprintf(stderr, "usage: driftnet-tx [-R] [-G] [-s [-B [-H] [-S|-N [-K] [-P] [-X ticks]]]] [-Z channels] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
+      fprintf(stderr, "usage: driftnet-tx [-V] [-R] [-G] [-s [-B [-H] [-S|-N [-K] [-P] [-X ticks]]]] [-Z channels] [-g group] [-p port] [-d secs] [-f frames/pkt] [-t ttl] [-r ref.raw]\n");
       return 1;
     }
   }
 
+  if (vban && (repair || drop || gap || bus_gap || upper_gap)) {
+    fprintf(stderr, "-V cannot be combined with RTP repair or gap options\n");
+    return 1;
+  }
   if ((periodic || gap) && (!split || refpath)) {
     fprintf(stderr, "-R and -G need -s without a reference file\n");
     return 1;
@@ -181,7 +217,7 @@ int main(int argc, char **argv) {
   if (split)
     fpp = 48;
   if (!port_set)
-    port = split ? 5004 : 16160;
+    port = vban ? 6980 : split ? 5004 : 16160;
   if (port < 1 || port > 65535 - 2 * (split + buses + 2 * stereo + repair) || secs < 1 || secs > 36000 ||
       fpp < 1 || fpp > 256 || ttl < 0 || ttl > 255) {
     fprintf(stderr, "invalid port, duration, packet size or ttl\n");
@@ -223,6 +259,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "frames/pkt too large\n");
     return 1;
   }
+  int32_t vban_samples[48][MAX_CH];
   uint8_t fix[16 + 48 * FLOW_CH * 3]; /* repair: covered flows, XOR of their payloads */
   uint16_t seq = 0;
   uint32_t ssrc = (uint32_t)rand() ^ (uint32_t)getpid() ^ (uint32_t)now_ns();
@@ -284,7 +321,9 @@ int main(int argc, char **argv) {
         phase[c] += step[c];
         frame[c] = c < loud ? (int32_t)(sin(phase[c]) * 0.8 * 2147483647.0) & ~0xFF : 0;
       }
-      if (stereo) {
+      if (vban) {
+        memcpy(vban_samples[i], frame, sizeof(vban_samples[i]));
+      } else if (stereo) {
         /* Eight channels (four L/R tracks) per flow: 5004, 5006, then the
            two auxiliary flows. The samples are sent unchanged. */
         uint8_t *flow[4] = {pkt, upper, side[0], side[1]};
@@ -327,6 +366,15 @@ int main(int argc, char **argv) {
       late++;
     if (first > deadline + max_late)
       max_late = first - deadline;
+    if (vban) {
+      if (send_vban(fd, &dst, (uint32_t)npkt, vban_samples) < 0) {
+        perror("sendto VBAN");
+        return 1;
+      }
+      ++npkt;
+      sent_frames += n;
+      continue;
+    }
     if (bus_gap && sent_frames >= 4 * RATE && sent_frames < 13 * RATE) {
       skipped++;
     } else if (buses && lose != 2) {
@@ -385,6 +433,6 @@ int main(int argc, char **argv) {
     return 1;
   }
   fprintf(stderr, "tx: worst scheduled send %llu us late\n", (unsigned long long)(max_late / 1000));
-  fprintf(stderr, "tx: %ld packets, %ld frames, %ld late\n", npkt * (1 + split + buses + 2 * stereo + repair) - skipped, sent_frames, late);
+  fprintf(stderr, "tx: %ld packets, %ld frames, %ld late\n", npkt * (vban ? 6 : 1 + split + buses + 2 * stereo + repair) - skipped, sent_frames, late);
   return 0;
 }

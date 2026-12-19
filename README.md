@@ -5,6 +5,44 @@ The DriftNet protocol sends 16 post-fader tracks, in mono or stereo, and three o
 This repository contains the [protocol](docs/link.md), the Rust receiver
 used by DriftNet, a test sender and tools to check timing and channel order.
 
+## VBAN / Emberline
+
+The second transport uses [VBAN PCM](https://vb-audio.com/Voicemeeter/VBANProtocol_Specifications.pdf)
+on UDP 6980. The [Emberline profile](https://github.com/spember16/ember16/blob/efce729ab3488308ddd0e9a2957e758a3898fb2a/juce/app/Vban.h)
+sends one 48-frame little-endian PCM24 packet per stream and tick. Frame
+counters align the streams through reordering and wrap. DriftOS sends at
+44.1 kHz. The receiver also accepts 48 kHz. DriftOS sends Master first,
+then the four track groups in ascending order, then Buses. DriftNet maps
+by name even when the packets arrive out of order.
+
+| Stream | DriftNet channels |
+| --- | --- |
+| SP16-T01-04 / SP16-T05-08 | 1–8 / 9–16 |
+| SP16-T09-12 / SP16-T13-16 | 17–24 / 25–32 |
+| SP16-MASTER | 33–34 |
+| SP16-BUSES | 35–40, FX return, phones, dry input |
+| SP16-OUTS alone | 1–8, first pair mirrored to 33–34 |
+
+Use `--split --buses --stereo --vban` for the profile. The default bind
+address is 0.0.0.0. For a single named stream add `--vban-stream=Stream1`.
+This path accepts 1–8 channels of PCM16/24/32 or float32 in blocks up to
+256 frames and 1,436 data bytes. It converts to 24-bit audio and groups
+frames into 48-frame blocks. Stop or change of source discards any
+incomplete final block. Specify `--source` to restrict the sender IP.
+
+Auto discovery uses the same challenge and lease on UDP 52167 with the
+distinct word `DRIFTNETVBAN1`. Native capability requests and repair packets
+are disabled on VBAN. Plain VBAN senders and receivers use a direct IP
+address or multicast. With a blank stream name and no source filter,
+`--vban-identify` enables local PING0 replies for Emberline **SEND TO**.
+Use the default unicast bind to receive broadcast requests. Replies carry
+the name DriftNet and the request counter, at most twice a second. They
+never select an audio source. Multicast disables replies.
+
+After building the test sender and release receiver, run
+`python3 proof/loopback.py --vban --file --seconds 4 --latencies 2 8`.
+The independent test sender also accepts `-V` for the six-stream profile.
+
 ## Record on a Mac
 
 [Download DriftNet for Mac](https://github.com/hdslave/DriftNet/releases/latest).

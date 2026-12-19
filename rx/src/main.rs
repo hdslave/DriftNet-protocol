@@ -11,10 +11,14 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 #[derive(Parser, Debug)]
-#[command(version,about="Receive DriftNet RTP/L24 audio",group(ArgGroup::new("sink").required(true).args(["output","live","null","list_devices"])))]
+#[command(version,about="Receive DriftNet RTP/L24 or VBAN PCM audio",group(ArgGroup::new("sink").required(true).args(["output","live","null","list_devices"])))]
 struct Args {
     /// Multicast group or local bind address (0.0.0.0 for unicast).
-    #[arg(long, default_value = "239.16.0.16")]
+    #[arg(
+        long,
+        default_value = "239.16.0.16",
+        default_value_if("vban", "true", "0.0.0.0")
+    )]
     group: Ipv4Addr,
     /// Only accept audio from the selected sender on all enabled ports.
     #[arg(long)]
@@ -22,7 +26,16 @@ struct Args {
     /// Local interface IPv4 address for multicast membership.
     #[arg(long, default_value = "0.0.0.0")]
     interface: Ipv4Addr,
-    /// First UDP port (v0 16160, split 5004).
+    /// Emberline TRACKS or OUTPUTS on one VBAN socket (UDP 6980).
+    #[arg(long, requires = "stereo", conflicts_with = "repair")]
+    vban: bool,
+    /// Listen to one named VBAN PCM stream instead (1-8 channels).
+    #[arg(long, requires = "vban")]
+    vban_stream: Option<String>,
+    /// Answer local VBAN identification requests for Emberline SEND TO.
+    #[arg(long, requires = "vban", conflicts_with_all = ["vban_stream", "source"])]
+    vban_identify: bool,
+    /// First UDP port (v0 16160, split 5004, VBAN 6980).
     #[arg(long, value_parser=clap::value_parser!(u16).range(1..=65533))]
     port: Option<u16>,
     /// DriftOS paired 8-channel streams, 1 ms, second port = first + 2.

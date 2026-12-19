@@ -1,4 +1,5 @@
 // MIT OR Apache-2.0. See LICENSE-MIT, LICENSE-APACHE.
+mod vban;
 use crate::Args;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use std::collections::VecDeque;
@@ -48,6 +49,13 @@ const RESTART_QUIET: Duration = Duration::from_millis(8);
 const RESTART_PAIR_WINDOW: Duration = Duration::from_millis(4);
 const PAIRED_PACKET_SIZE: usize = 12 + 3 * (CH / 2) * MS;
 
+struct TrackHeader {
+    seq: u16,
+    ts: u32,
+    ssrc: u32,
+    flags: u8,
+}
+
 pub struct Datagram<'a> {
     flow: usize,
     bytes: &'a [u8],
@@ -64,9 +72,13 @@ fn open_socket(args: &Args, port: u16) -> io::Result<UdpSocket> {
     if ip.is_multicast() {
         sock.set_reuse_address(true)?;
     }
-    // Some macOS configurations cap socket buffers below 8 MiB.
-    if sock.set_recv_buffer_size(1024 * 1024).is_err() {
-        sock.set_recv_buffer_size(256 * 1024)?;
+    // A file write can briefly stall all six VBAN streams on the
+    // same socket. Give capture more kernel space where supported.
+    // Keep live queues small so playback cannot trail a long stall.
+    let capture = args.vban && args.output.is_some();
+    if !capture || sock.set_recv_buffer_size(4 * 1024 * 1024).is_err() {
+        sock.set_recv_buffer_size(1024 * 1024)
+            .or_else(|_| sock.set_recv_buffer_size(256 * 1024))?;
     }
     let bind = if ip.is_multicast() {
         Ipv4Addr::UNSPECIFIED
@@ -95,6 +107,7 @@ pub fn interactive() {
 }
 
 pub struct Receiver {
+    vban: Option<Box<vban::Input>>,
     sockets: Vec<UdpSocket>,
     source: Option<Ipv4Addr>,
     capture: bool,
@@ -126,11 +139,21 @@ impl Receiver {
                 if self.source.is_some_and(|ip| addr.ip() != ip) {
                     return Ok(true);
                 }
-                timeline.insert(Datagram {
-                    flow,
-                    arrival: Instant::now(),
-                    bytes: &self.buf[..len],
-                });
+                let arrival = Instant::now();
+                let bytes = &self.buf[..len];
+                if let Some(input) = &mut self.vban {
+                    if bytes.get(4).is_some_and(|b| b & 0xe0 == 0x60) {
+                        input.service(&self.sockets[flow], addr, arrival, bytes);
+                    } else {
+                        input.insert(timeline, addr, arrival, bytes);
+                    }
+                } else {
+                    timeline.insert(Datagram {
+                        flow,
+                        arrival,
+                        bytes,
+                    });
+                }
                 Ok(true)
             }
             Err(e)
@@ -145,6 +168,15 @@ impl Receiver {
         }
     }
 
+    fn awaited(&self, timeline: &Timeline) -> u8 {
+        let bits = timeline.awaited();
+        if self.vban.is_some() {
+            u8::from(bits != 0)
+        } else {
+            bits
+        }
+    }
+
     // Wait only on the ports still needed for the front pair. Darwin poll
     // rounds timeouts to whole milliseconds, so use select for this deadline.
     #[cfg(unix)]
@@ -152,7 +184,7 @@ impl Receiver {
         use rustix::event::{fd_set_insert, fd_set_num_elements, select, FdSetElement};
         use std::os::fd::AsRawFd;
 
-        if self.sockets.len() < 2 {
+        if self.sockets.len() < 2 && self.vban.is_none() {
             return Ok(());
         }
         let mut fds = [-1; FLOWS];
@@ -168,7 +200,7 @@ impl Receiver {
         let session = timeline.restarts;
         for _ in 0..8 {
             let left = end.saturating_duration_since(Instant::now());
-            let awaited = timeline.awaited();
+            let awaited = self.awaited(timeline);
             if left.is_zero() || timeline.restarts != session || awaited == 0 {
                 break;
             }
@@ -201,10 +233,10 @@ impl Receiver {
 
     #[cfg(not(unix))]
     pub fn recover(&mut self, timeline: &mut Timeline, _us: u64) -> io::Result<()> {
-        if self.sockets.len() < 2 {
+        if self.sockets.len() < 2 && self.vban.is_none() {
             return Ok(());
         }
-        let awaited = timeline.awaited();
+        let awaited = self.awaited(timeline);
         for flow in 0..self.sockets.len() {
             if awaited & (1 << flow) != 0 {
                 self.read_port(flow, timeline)?;
@@ -246,7 +278,16 @@ impl Receiver {
         let Some(first) = self.turn(preferred).find(|&i| ready & (1 << i) != 0) else {
             return Ok(());
         };
-        if !self.read_port(first, timeline)? || self.sockets.len() == 1 {
+        if !self.read_port(first, timeline)? {
+            return Ok(());
+        }
+        if self.vban.is_some() {
+            // All six streams share the socket. Consume the rest of a ready
+            // tick without polling six times or waiting for an absent stream.
+            drain_available(timeline, self.capture, |q| self.read_port(0, q))?;
+            return Ok(());
+        }
+        if self.sockets.len() == 1 {
             return Ok(());
         }
         ready &= !(1 << first);
@@ -301,6 +342,22 @@ fn drain_available(
 
 pub fn listen(args: &Args) -> io::Result<Receiver> {
     interactive();
+    if args.vban {
+        let mut input = vban::Input::new(args.vban_stream.as_deref())?;
+        input.identify = args.vban_identify && !args.group.is_multicast();
+        let port = args.port.unwrap_or(6980);
+        let socket = open_socket(args, port)?;
+        socket.set_nonblocking(true)?;
+        eprintln!("listening for VBAN on {} UDP {port}", args.group);
+        return Ok(Receiver {
+            vban: Some(Box::new(input)),
+            sockets: vec![socket],
+            source: args.source,
+            capture: args.output.is_some(),
+            next: 0,
+            buf: vec![0; 65536],
+        });
+    }
     let port = args.port.unwrap_or(if args.split { 5004 } else { 16160 });
     // Bus on port + 4, stereo tracks 9-16 on port + 6 and port + 8.
     let aux = if args.stereo {
@@ -358,6 +415,7 @@ pub fn listen(args: &Args) -> io::Result<Receiver> {
         }
     );
     Ok(Receiver {
+        vban: None,
         sockets,
         source: args.source,
         capture: args.output.is_some(),
@@ -491,6 +549,9 @@ struct Slot {
 // unrelated clock cannot advance the tracks or trigger a restart. 128 ticks
 // cover the full reorder window.
 struct AuxPacket {
+    // Complete on RTP. VBAN sends the master (1) and the six other
+    // channels (2) separately, and either part can arrive first.
+    parts: u8,
     pt: u8,
     seq: u16,
     timestamp: u32,
@@ -552,6 +613,7 @@ impl Aux {
             }
         }
         *slot = Some(AuxPacket {
+            parts: 3,
             pt,
             seq,
             timestamp,
@@ -563,6 +625,10 @@ impl Aux {
 
 fn l24(s: &[u8]) -> f32 {
     i32::from_be_bytes([s[0], s[1], s[2], 0]) as f32 / 2147483648.0
+}
+
+fn l24_le(s: &[u8]) -> f32 {
+    i32::from_le_bytes([0, s[0], s[1], s[2]]) as f32 / 2147483648.0
 }
 
 struct Repair {
@@ -815,6 +881,7 @@ impl Timeline {
         } else if let Some(aux) = self.aux[flow - 2].as_mut() {
             let index = aux_seq % aux.slots.len();
             aux.slots[index] = Some(AuxPacket {
+                parts: 3,
                 pt: self.layout.unwrap(),
                 seq,
                 timestamp: ts,
@@ -865,7 +932,13 @@ impl Timeline {
     }
 
     fn aux_missing(&self, i: usize) -> bool {
-        self.aux[i].is_some() && self.cursor.and_then(|ts| self.aux_slot_at(i, ts)).is_none()
+        let Some(aux) = &self.aux[i] else {
+            return false;
+        };
+        self.cursor
+            .and_then(|ts| self.aux_slot_at(i, ts))
+            .and_then(|index| aux.slots[index].as_ref())
+            .is_none_or(|packet| packet.parts != 3)
     }
 
     // Auxiliary flows still worth waiting for at the cursor, as flow bits.
@@ -908,15 +981,17 @@ impl Timeline {
     fn take_aux(&mut self, i: usize) -> Option<AuxFrames> {
         let slot = self.cursor.and_then(|ts| self.aux_slot_at(i, ts));
         let aux = self.aux[i].as_mut()?;
-        if let Some(index) = slot {
+        let packet = slot.and_then(|index| aux.slots[index].take());
+        if packet.as_ref().is_some_and(|p| p.parts == 3) {
             aux.received += 1;
             aux.consecutive_gaps = 0;
-            return aux.slots[index].take().map(|p| p.frames);
+            return packet.map(|p| p.frames);
         }
         aux.consecutive_gaps = aux.consecutive_gaps.saturating_add(1);
         self.losses += u64::from(aux.consecutive_gaps <= 3);
         aux.missing += MS as u64;
-        None
+        // Keep the arriving VBAN half even when its peer ran out of time.
+        packet.map(|p| p.frames)
     }
 
     // Call before popping the millisecond these frames belong to.
@@ -1184,14 +1259,36 @@ impl Timeline {
         let seq = u16::from_be_bytes(b[2..4].try_into().unwrap());
         let ts = u32::from_be_bytes(b[4..8].try_into().unwrap());
         let ssrc = u32::from_be_bytes(b[8..12].try_into().unwrap());
-        if self.already_rebuilt(f, seq, ts, ssrc, d.arrival) {
+        let header = TrackHeader {
+            seq,
+            ts,
+            ssrc,
+            flags: b[1],
+        };
+        self.insert_track::<false>(d, header);
+    }
+
+    // RTP retains its header for source validation. VBAN has already
+    // validated the source and passes little-endian PCM directly.
+    fn insert_track<const LE: bool>(&mut self, d: Datagram, header: TrackHeader) {
+        let TrackHeader {
+            seq,
+            ts,
+            ssrc,
+            flags,
+        } = header;
+        let f = d.flow;
+        let width = if self.split { 8 } else { CH };
+        let data = if LE { d.bytes } else { &d.bytes[12..] };
+        debug_assert!(!LE || (self.split && data.len() == 3 * width * MS));
+        if !LE && self.already_rebuilt(f, seq, ts, ssrc, d.arrival) {
             // The port works. Keep its place in the stream up to date.
             self.sources[f].ssrc = Some(ssrc);
             self.sources[f].last = Some((seq, ts, d.arrival));
             self.duplicates += 1;
             return;
         }
-        let count = (b.len() - 12) / (3 * width);
+        let count = data.len() / (3 * width);
         let diff = ts.wrapping_sub(self.cursor.unwrap_or(ts)) as i32;
         // A new session rotates both SSRCs. A delayed packet on the
         // other port can otherwise fill the new pair before its peer
@@ -1203,7 +1300,7 @@ impl Timeline {
             return;
         }
         let changed = self.sources[f].ssrc.is_some_and(|s| s != ssrc);
-        if changed && b[1] & 128 == 0 && !self.allow_unmarked_change(&d, ts, ssrc, seq) {
+        if !LE && changed && flags & 128 == 0 && !self.allow_unmarked_change(&d, ts, ssrc, seq) {
             return;
         }
         // Ten seconds behind is not a late packet. RTP time wraps every 25
@@ -1218,7 +1315,7 @@ impl Timeline {
             return;
         }
         // One layout per session. A sender switches only with a new SSRC.
-        let pt = b[1] & 0x7f;
+        let pt = flags & 0x7f;
         if self.layout.is_none() && pt == PT_MONO {
             // The counts describe the current session. Mono has no such flows.
             for aux in self.aux[1..].iter_mut().flatten() {
@@ -1230,7 +1327,7 @@ impl Timeline {
             return;
         }
         if self.cursor.is_none() {
-            self.joined_mid_pair = self.split && f == 1 && b[1] & 128 == 0;
+            self.joined_mid_pair = self.split && f == 1 && flags & 128 == 0;
         }
         let session_rate = self.rate();
         let cursor = self.cursor.get_or_insert(ts);
@@ -1271,21 +1368,23 @@ impl Timeline {
         }
         let range = offset.max(0) as usize..end;
         let overlap = offset.min(0).unsigned_abs() as usize;
-        let payload = &b[12 + overlap * width * 3..];
+        let payload = &data[overlap * width * 3..];
         let fresh = if self.split {
-            self.decode::<8>(range, f, payload)
+            self.decode::<8, LE>(range, f, payload)
         } else {
-            self.decode::<CH>(range, f, payload)
+            self.decode::<CH, LE>(range, f, payload)
         };
         if !fresh {
             self.duplicates += 1;
         }
-        self.rebuild(ts, d.arrival);
+        if !LE {
+            self.rebuild(ts, d.arrival);
+        }
     }
 
     // Iterate the destination window directly. Each supported packet layout
     // has a fixed channel count, even when the legacy packet size varies.
-    fn decode<const WIDTH: usize>(
+    fn decode<const WIDTH: usize, const LE: bool>(
         &mut self,
         range: std::ops::Range<usize>,
         flow: usize,
@@ -1308,7 +1407,7 @@ impl Timeline {
                 .iter_mut()
                 .zip(raw.chunks_exact(3))
             {
-                *out = l24(s);
+                *out = if LE { l24_le(s) } else { l24(s) };
             }
         }
         fresh
@@ -1637,6 +1736,7 @@ mod tests {
 
     fn repair_receiver(capture: bool) -> Receiver {
         Receiver {
+            vban: None,
             sockets: (0..FLOWS)
                 .map(|_| {
                     let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -2067,6 +2167,7 @@ mod tests {
     #[test]
     fn foreign_audio_is_drained_without_priming_or_resetting_either_flow() {
         let mut rx = Receiver {
+            vban: None,
             sockets: (0..2)
                 .map(|_| {
                     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -2117,6 +2218,7 @@ mod tests {
             })
             .collect();
         let mut rx = Receiver {
+            vban: None,
             sockets,
             source: Some(Ipv4Addr::LOCALHOST),
             capture: false,
